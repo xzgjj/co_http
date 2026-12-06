@@ -1,0 +1,285 @@
+# ci/policy.toml —— co_http CI 的机器可读策略（唯一阈值来源）
+#
+# 人读规范：docs/ci/CI_SPEC.md（规则 ID / 严重度 / 流程与人工判断边界）
+# 基线：ci/baseline.json（--init 由实测生成；只允许收紧，不允许放宽）
+#
+# 约定：
+#   * 阈值只紧不宽：任何数值上限不得比 ci/baseline.json 的 policy_floor 更宽松（M3 校验）。
+#   * 首次引入即基线：现存存量问题由 --init 记录进 baseline，之后只对新问题阻断。
+#   * 判定只认实测：所有检查必须输出测量值（measured），不得凭维护者声明放行。
+#   * 本文件属于受保护路径：修改需要审批（X3）。
+
+version = 1
+spec = "docs/ci/CI_SPEC.md"
+baseline = "ci/baseline.json"
+
+[git]
+# Windows 工作区可能是 CRLF，而 CI 在 WSL/Linux 执行；统一归一化，避免整仓假改动。
+autocrlf = true
+# 改动集基准：HEAD 时 = 工作区未提交改动（"每次修改后自动检查"）。
+# CI 服务器上可用 --base <ref> 覆盖为 PR/diff 基准。
+base = "HEAD"
+
+[retry]
+# 同一失败指纹连续出现达到该次数即停止，交人工（防止 agent 无限循环）。
+max_attempts = 3
+state_dir = ".ci/state"
+
+[approval]
+dir = ".ci/approvals"
+approvers = ["xzgjj"]
+actor_env = "CI_ACTOR"
+default_actor = "agent"
+max_age_hours = 24
+
+[report]
+json_out = ".ci/state/latest.json"
+# 人工判断项与变更集一并落盘，便于复盘/交接。
+summary_out = ".ci/state/latest.txt"
+
+# ------------------------------------------------------------------ 文档
+
+[[documents.classes]]
+name = "planning"
+# 规划与要求文档：必须精炼，上限 3000 字（非空白字符数）。
+globs = [
+  "CLAUDE.md",
+  "AGENTS.md",
+  "SPEC.md",
+  "cli.md",
+  "implementation_plan*.md",
+  "AGENT_EXECUTION_PROTOCOL.md",
+  "docs/plans/**",
+  "docs/plan/**",
+  "docs/ci/CI_SPEC.md",
+]
+unit = "chars"
+max = 3000
+
+[[documents.classes]]
+name = "entry"
+# 入口/导航文档：20 KB 内。
+globs = ["README.md", "docs/README.md"]
+unit = "bytes"
+max = 20480
+
+[[documents.classes]]
+name = "design"
+# 设计文档：内容需要展开，不设字数上限（但有重复段落与链接约束）。
+globs = ["docs/design*.md", "docs/design/**"]
+unit = "bytes"
+max = 0   # 0 = 不设上限
+
+[[documents.classes]]
+name = "analysis"
+# 记录/分析文档：不设字数上限。
+globs = ["docs/analysis/**", "docs/*分析*.md", "docs/*图示*.md", "docs/*记录*.md", "docs/notes/**"]
+unit = "bytes"
+max = 0
+
+[[documents.classes]]
+name = "default"
+# 其它文档：默认 20 KB。
+globs = ["**/*.md", "**/*.txt", "**/*.rst"]
+unit = "bytes"
+max = 20480
+
+[documents]
+ignore_globs = ["include/**", "build/**", ".ci/**", ".ci-tmp/**", ".agents/**", "static/jquery.min.js"]
+
+[documents.dedupe]
+# 重复段落：归一化空白后完全相同（>= min_chars）；
+# 或高度相似（>= near_min_chars 且相似度 >= ratio）——"同一规则到处复制"。
+min_chars = 100
+near_min_chars = 200
+ratio = 0.92
+skip_fenced_code = true
+# 跨文件比较；命中即 fail（人工判断保留哪一处事实来源）。
+cross_file = true
+max_reports = 20
+
+[documents.links]
+enabled = true
+check_anchors = true
+# docs/ 下的文档应能从入口文档索引到；孤儿只提示（不阻断）。
+orphan_is_warn = true
+index_files = ["README.md", "docs/README.md"]
+
+[documents.consistency]
+# 文档-代码一致性：只检查"描述现状"的文档类；设计/规划类允许描述未来。
+classes = ["entry", "analysis"]
+check_referenced_paths = true
+path_extensions = [".hpp", ".cpp", ".md", ".html", ".js", ".txt", ".ico"]
+check_routes = true
+route_source_globs = ["*.cpp"]
+ignore_absolute_paths = true
+max_reports = 30
+
+# ------------------------------------------------------------------ 代码
+
+[code.build]
+build_dir = "build/ci"
+clean = true
+cmake_args = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+jobs = 0            # 0 = nproc
+targets = []        # 空 = 全部目标
+timeout_s = 600
+warning_budget = 0  # 允许的新增编译警告数（基线外）
+
+[code.format]
+enabled = true
+# 只要求"本次改动行"符合格式（存量代码不整仓重排，避免大 diff）。
+include = ["*.hpp", "*.cpp"]
+exclude = ["include/**"]
+config = ".clang-format"
+mode = "changed_lines"
+timeout_s = 120
+
+[code.complexity]
+tool = "clang-tidy"
+checks = "-*,readability-function-size,readability-function-cognitive-complexity"
+header_filter = true
+max_cognitive = 25
+max_function_lines = 120
+# function-size 的其它阈值（0 = 用 clang-tidy 默认）
+max_statements = 0
+max_nesting = 0
+timeout_s = 300
+# 不能生成 compile_commands.json 时跳过（并在报告里 skip，不静默通过）
+require_compile_db = true
+
+[code.duplicates]
+# 重复代码：token 级滑窗。命中记录进基线，新重复阻断（人工判断是否应共享实现）。
+include = ["*.hpp", "*.cpp"]
+exclude = ["include/**"]
+min_tokens = 80
+max_reports = 15
+
+[code.unused]
+# 未使用代码：启发式（只认定义、无引用）。严重度 warn，交人工判断"抽象是否必要"。
+include = ["*.hpp", "*.cpp"]
+exclude = ["include/**"]
+min_symbol_length = 5
+max_reports = 20
+
+[code.layering]
+# 依赖方向：第三方代码不得反向依赖项目；项目头文件不得引入第三方内部实现。
+third_party_globs = ["include/**"]
+project_globs = ["*.hpp", "*.cpp"]
+forbidden_project_globs_in_third_party = ["*.hpp", "*.cpp"]
+forbidden_includes_in_project = ["include/bearssl/impl/**", "include/inner.h"]
+forbid_include_cpp = true
+
+[[code.layering.layers]]
+name = "base"
+# 最底层：不得依赖任何其它项目模块
+files = ["bytes_buffer.hpp", "string_map.hpp", "enum_magic.hpp", "expected.hpp", "callback.hpp"]
+may_include = []
+
+[[code.layering.layers]]
+name = "runtime"
+files = ["timer_context.hpp", "stop_source.hpp"]
+may_include = ["base"]
+
+[[code.layering.layers]]
+name = "io"
+files = ["io_context.hpp"]
+may_include = ["base", "runtime"]
+
+[[code.layering.layers]]
+name = "http"
+files = ["http_codec.hpp"]
+may_include = ["base"]
+
+[[code.layering.layers]]
+name = "service"
+files = ["http_server.hpp", "http_client.hpp"]
+may_include = ["base", "runtime", "io", "http"]
+
+[code.headers]
+# 头文件自包含：每个项目头文件应能单独 #include 编译（发现隐式依赖）。
+enabled = true
+include = ["*.hpp"]
+exclude = ["include/**"]
+cxxflags = ["-std=c++17", "-fsyntax-only", "-I.", "-Iinclude"]
+timeout_s = 120
+
+# ------------------------------------------------------------------ 测试
+
+[tests]
+# 单元测试（C++ 断言）：不引入新依赖，CI 直接编译运行。
+unit_source = "ci/tests/unit_test.cpp"
+unit_binary = "build/ci/unit_test"
+unit_cxxflags = ["-std=c++17", "-Wall", "-Wextra", "-O1", "-I.", "-Iinclude"]
+unit_timeout_s = 120
+
+# 集成冒烟测试：起真实服务器进程，逐用例重启，端口固定可重复。
+smoke_script = "ci/tests/smoke_test.py"
+smoke_binary = "build/ci/chat_server"
+smoke_cwd = "build"
+smoke_port = 8080
+smoke_timeout_s = 300
+
+# 受保护的回归测试：删除/改名需要审批；清单里的用例缺失即告警并阻断。
+protected_globs = ["ci/tests/**"]
+deletion_alert = true
+# 基线里必须存在的用例（由 --init 写入 baseline.tests）
+inventory_source = "ci/tests/inventory.json"
+
+# ------------------------------------------------------------------ 改动治理
+
+[diff]
+# 默认改动白名单（任务可用 --scope 缩窄/扩展；扩展受保护路径仍需审批）。
+default_scope = ["*.hpp", "*.cpp", "docs/**", "README.md", "static/**", "CMakeLists.txt"]
+# 单次改动预算（未提交改动 vs base）；超预算需要审批（X2）。
+max_changed_lines = 400
+max_files = 30
+
+# 受保护路径：改动需要审批（规则文件/基线/测试/构建定义）。
+protected_globs = [
+  "ci/**",
+  "ci/tests/**",
+  "ci/baseline.json",
+  ".clang-format",
+  ".github/**",
+  "docs/ci/**",
+  "CMakeLists.txt",
+]
+# 删除受保护文件 = 告警 + 阻断（审批可放行，但必须在报告里显式记录）。
+deletion_alert = true
+
+# ------------------------------------------------------------------ CI 自检
+
+[selfcheck]
+# CI 自身的单元测试（检查器逻辑），防止"检查器本身坏了却一直绿"。
+dir = "ci/selftest"
+pattern = "test_*.py"
+timeout_s = 180
+
+# ------------------------------------------------------------------ 只紧不宽（棘轮）
+
+[meta.ratchet]
+# 上限类：当前值必须 <= 基线记录值（调大 = 放宽，M3 拒绝）。
+max_keys = [
+  "retry.max_attempts",
+  "documents.entry_max",
+  "documents.planning_max",
+  "documents.default_max",
+  "code.build.warning_budget",
+  "code.complexity.max_cognitive",
+  "code.complexity.max_function_lines",
+  "code.duplicates.max_reports",
+  "code.unused.max_reports",
+  "code.format.timeout_s",
+  "diff.max_changed_lines",
+  "diff.max_files",
+  "tests.smoke_timeout_s",
+]
+# 下限类：当前值必须 >= 基线记录值（调小 = 放宽，M3 拒绝）。
+min_keys = [
+  "documents.dedupe.min_chars",
+  "documents.dedupe.near_min_chars",
+  "documents.dedupe.ratio",
+  "code.duplicates.min_tokens",
+]
+

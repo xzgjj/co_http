@@ -1,7 +1,7 @@
 // http_codec 单元测试（快速、无网络）。
 // 覆盖：请求行拆分、头部语法、Content-Length 严格解析、chunked 识别、
 // 正文/流水线剩余字节切分、状态行 reason phrase。
-#include "http_codec.hpp"
+#include "co_http/http_codec.hpp"
 
 #include <cstdio>
 #include <cstring>

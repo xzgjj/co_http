@@ -16,8 +16,8 @@
 #include <memory>
 #include <vector>
 
-#include "callback.hpp"
-#include "stop_source.hpp"
+#include "co_http/callback.hpp"
+#include "co_http/stop_source.hpp"
 
 struct timer_context {
     using clock = std::chrono::steady_clock;

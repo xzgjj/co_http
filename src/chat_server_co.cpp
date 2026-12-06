@@ -2,10 +2,10 @@
 //
 // 构建：CMake 对"仅本文件"开启 C++20（全局仍是 C++17），产物 chat_server_co。
 // 自检：./chat_server_co --selftest（Task 组合 + 协程 sleep + 工作窃取线程池）。
-#include "chat_business.hpp"
-#include "co_http_server.hpp"
-#include "co_io.hpp"
-#include "scheduler.hpp"
+#include "co_http/chat_business.hpp"
+#include "co_http/co_http_server.hpp"
+#include "co_http/co_io.hpp"
+#include "co_http/scheduler.hpp"
 
 #include <chrono>
 #include <cstdio>

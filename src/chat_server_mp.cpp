@@ -4,7 +4,7 @@
 //   - 子进程共用 chat_server_app 的路由/业务（统一设计）；
 //   - 各进程内存中的聊天状态互相独立（演示 SO_REUSEPORT 分流与进程级并行）；
 //   - 父进程只负责拉起与转发 SIGTERM/SIGINT，退出时不留下孤儿进程。
-#include "chat_server_app.hpp"
+#include "co_http/chat_server_app.hpp"
 
 #include <cerrno>
 #include <csignal>

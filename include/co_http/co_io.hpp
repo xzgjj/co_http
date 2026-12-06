@@ -5,9 +5,9 @@
 #include <chrono>
 #include <coroutine>
 
-#include "expected.hpp"
-#include "io_context.hpp"
-#include "task.hpp"
+#include "co_http/expected.hpp"
+#include "co_http/io_context.hpp"
+#include "co_http/task.hpp"
 
 namespace coio {
 

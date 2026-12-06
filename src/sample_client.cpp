@@ -1,7 +1,7 @@
 // 最小 HTTP 客户端示例：访问 142857.red，1 秒后再请求一次。
 // 用来验证 http_client 的连接池和异步请求链路，需要外网。
-#include "io_context.hpp"
-#include "http_client.hpp"
+#include "co_http/io_context.hpp"
+#include "co_http/http_client.hpp"
 
 // 发起第一次请求，成功后延迟 1 秒再发一次，然后进入事件循环。
 void client() {

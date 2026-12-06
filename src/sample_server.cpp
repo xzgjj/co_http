@@ -1,7 +1,7 @@
 // 最小 HTTP 服务端示例：监听 127.0.0.1:8080，把请求正文原样回显。
 // 用来单独验证 http_server 和事件循环，不涉及聊天业务。
-#include "io_context.hpp"
-#include "http_server.hpp"
+#include "co_http/io_context.hpp"
+#include "co_http/http_server.hpp"
 
 // 注册一条回显路由并进入事件循环。
 void server() {

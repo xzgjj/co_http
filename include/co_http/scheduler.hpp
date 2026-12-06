@@ -20,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-#include "callback.hpp"
+#include "co_http/callback.hpp"
 
 struct work_stealing_scheduler {
     struct worker {

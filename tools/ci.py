@@ -3,7 +3,7 @@
 
 用法：
     python3 tools/ci.py build      # Release 构建
-    python3 tools/ci.py test       # ctest + P0/P1/P3（回调版 + 协程版）
+    python3 tools/ci.py test       # ctest + 黑盒（回调基线 + 协程版）
     python3 tools/ci.py asan       # ASan/UBSan 构建并跑同一套黑盒用例
     python3 tools/ci.py stress     # 连接与压测（两版）
     python3 tools/ci.py ci         # 以上全部（CI 入口）
@@ -29,6 +29,9 @@ PY_TESTS = [
     "tests/test_p5_frontend.py",
     "tests/test_p5_tls.py",
 ]
+
+# 回调版已冻结 SSE/WebSocket，实时推送用例只对协程版运行。
+CALLBACK_TESTS = [t for t in PY_TESTS if "p4_realtime" not in t]
 
 
 def run(cmd, env=None, tail=2500):
@@ -63,14 +66,14 @@ def step_unit():
     return run(["ctest", "--test-dir", BUILD, "--output-on-failure"]) == 0
 
 
-def step_pytests(binary=None, env_extra=None):
+def step_pytests(binary=None, env_extra=None, tests=None):
     env = dict(os.environ)
     if binary:
         env["CHAT_SERVER_BIN"] = binary
     if env_extra:
         env.update(env_extra)
     ok = True
-    for test in PY_TESTS:
+    for test in (tests or PY_TESTS):
         ok = run([sys.executable, test, "-v"], env=env) == 0 and ok
     return ok
 
@@ -87,7 +90,7 @@ def step_test():
     ok = step_unit()
     callback = os.path.join(BUILD, "chat_server")
     co = os.path.join(BUILD, "chat_server_co")
-    ok = step_pytests(callback) and ok
+    ok = step_pytests(callback, tests=CALLBACK_TESTS) and ok
     ok = step_selftest(co) and ok
     ok = step_pytests(co) and ok
     ok = run([sys.executable, "tests/test_p4_multiprocess.py", "-v"]) == 0 and ok
@@ -105,8 +108,13 @@ def step_asan():
         ],
     ):
         return False
-    env = {"ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1", "UBSAN_OPTIONS": "halt_on_error=1"}
-    ok = step_pytests(os.path.join(ASAN_BUILD, "chat_server"), env)
+    env = {
+        "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1",
+        "UBSAN_OPTIONS": "halt_on_error=1",
+        # sanitizer 运行时自身依赖 fd，EMFILE 用例在 ASan 下没有意义。
+        "CO_HTTP_SKIP_EMFILE": "1",
+    }
+    ok = step_pytests(os.path.join(ASAN_BUILD, "chat_server"), env, tests=CALLBACK_TESTS)
     ok = run([os.path.join(ASAN_BUILD, "chat_server_co"), "--selftest"],
              env={**os.environ, **env}) == 0 and ok
     ok = step_pytests(os.path.join(ASAN_BUILD, "chat_server_co"), env) and ok

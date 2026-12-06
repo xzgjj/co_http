@@ -31,10 +31,10 @@
 #include <utility>
 #include <vector>
 
-#include "timer_context.hpp"
-#include "bytes_buffer.hpp"
-#include "expected.hpp"
-#include "tls.hpp"
+#include "co_http/timer_context.hpp"
+#include "co_http/bytes_buffer.hpp"
+#include "co_http/expected.hpp"
+#include "co_http/tls.hpp"
 #include <cassert>
 #include <array>
 

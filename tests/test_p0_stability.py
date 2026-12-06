@@ -203,6 +203,10 @@ class TestResourceExhaustion(unittest.TestCase):
     """P0-3/P0-5：fd 耗尽（EMFILE）时不得抛异常退出。"""
 
     def test_emfile_keeps_server_alive(self):
+        # ASan/UBSan 运行时自身需要 pipe() 等 fd；刻意耗尽 fd 会让
+        # sanitizer 内部 CHECK 失败并退出，与服务端稳定性无关。
+        if os.environ.get("CO_HTTP_SKIP_EMFILE") == "1":
+            self.skipTest("EMFILE case is not meaningful under sanitizer runtime")
         srv = harness.Server(nofile=64)
         srv.wait_ready()
         socks = []

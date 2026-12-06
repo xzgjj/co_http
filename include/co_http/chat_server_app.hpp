@@ -2,9 +2,9 @@
 // 与协程版共用 chat_business/http_delivery/metrics（统一设计）。
 #pragma once
 
-#include "io_context.hpp"
-#include "http_server.hpp"
-#include "chat_business.hpp"
+#include "co_http/io_context.hpp"
+#include "co_http/http_server.hpp"
+#include "co_http/chat_business.hpp"
 
 #include <chrono>
 #include <csignal>
@@ -87,21 +87,20 @@ inline void register_routes(http_server &server) {
         request.write_response(200, metrics_json(), "application/json");
     });
 
-    // SSE：服务端推送（Connection: close 定界；浏览器 EventSource 可直接用）。
+    // 回调版的 SSE / WebSocket 状态机已冻结（见 legacy/callback_stream_state.hpp）。
+    // 实时推送统一由协程版 chat_server_co 提供；这里显式返回 501，避免静默降级。
     router.route(http_method::GET, "/events",
                  [](http_server::http_request &request) {
-                     request.begin_sse(chat::parse_cursor_query(request.query));
+                     request.write_response(
+                         501,
+                         "501 Not Implemented: callback streaming is frozen; "
+                         "use chat_server_co\n");
                  });
-    // WebSocket：校验升级头 → 101 → 帧循环（文本消息发布到聊天 hub）。
     router.route(http_method::GET, "/ws", [](http_server::http_request &request) {
-        if (!realtime::ws_is_upgrade(request.headers)) {
-            return request.write_response(400, "400 Bad Request");
-        }
-        auto key = request.headers.find("sec-websocket-key");
-        if (key == request.headers.end() || key->second.empty()) {
-            return request.write_response(400, "400 Bad Request");
-        }
-        request.begin_websocket(realtime::ws_accept_key(key->second));
+        request.write_response(
+            501,
+            "501 Not Implemented: callback streaming is frozen; "
+            "use chat_server_co\n");
     });
     router.route(http_method::POST, "/send",
                  [](http_server::http_request &request) {

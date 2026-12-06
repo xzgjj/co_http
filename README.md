@@ -10,57 +10,66 @@
 
 ## 功能
 
+
+
+
+
 | 模块 | 内容 |
 |---|---|
 | HTTP | HTTP/1.1 常用子集：method + path 路由、HEAD、query、keep-alive、pipelining、Content-Length 校验、请求上限与超时 |
-| 聊天 | `/send` 发消息、`/recv` 拉历史、长轮询、SSE、WebSocket；消息环形缓冲与 SQLite 持久化 |
-| 服务端 | 回调版、C++20 协程版、多进程 `SO_REUSEPORT` 实验版 |
+| 聊天 | `/send` 发消息、`/recv` 拉历史与长轮询（两版通用）；SSE、WebSocket 仅协程版；消息环形缓冲与 SQLite 持久化 |
+| 服务端 | 回调版（HTTP 协议基线，流式状态机已冻结）、C++20 协程版（默认产品）、多进程 `SO_REUSEPORT` 实验版 |
 | 静态资源 | 启动缓存、ETag/304、gzip、sendfile |
 | 可观测 | `/healthz`、`/metrics`、访问日志 |
 | 安全 | 请求上限、连接上限、整请求 deadline、TLS（OpenSSL） |
 | 前端 | 原生 HTML/CSS/JS，无第三方 CDN；WebSocket 优先，SSE 回退；昵称本地保存；深色模式 |
 
+
+
+![PixPin_2026-11-11_21-59-57](../../../../../../图片/md/PixPin_2026-11-11_21-59-57.jpg)
+
+
+
 ## 架构
 
 ```
-chat_server.cpp      聊天业务路由（回调版）
-chat_server_co.cpp   聊天业务路由（协程版）
-chat_server_mp.cpp   多进程实验入口
+src/chat_server.cpp      聊天业务路由（回调版，协议基线）
+src/chat_server_co.cpp   聊天业务路由（协程版，默认产品）
+src/chat_server_mp.cpp   多进程实验入口
         │
-        ├── http_server.hpp / co_http_server.hpp   连接与请求处理
-        ├── http_codec.hpp                         HTTP 编解码
-        ├── chat_business.hpp                      消息、长轮询广播、SQLite
-        ├── http_delivery.hpp                      静态缓存、ETag、gzip
-        ├── realtime.hpp / ws_hub.hpp              SSE / WebSocket
-        └── tls.hpp                                TLS
+        ├── include/co_http/http_server.hpp / co_http_server.hpp   连接与请求处理
+        ├── include/co_http/http_codec.hpp                         HTTP 编解码
+        ├── include/co_http/chat_business.hpp                      消息、长轮询广播、SQLite
+        ├── include/co_http/http_delivery.hpp                      静态缓存、ETag、gzip
+        ├── include/co_http/realtime.hpp / ws_hub.hpp              SSE / WebSocket
+        └── include/co_http/tls.hpp                                TLS
                 │
-                ├── io_context.hpp    epoll 事件循环与异步操作
-                ├── timer_context.hpp 定时器
-                └── stop_source.hpp   取消令牌
+                ├── include/co_http/io_context.hpp    epoll 事件循环与异步操作
+                ├── include/co_http/timer_context.hpp 定时器
+                └── include/co_http/stop_source.hpp   取消令牌
+
+legacy/callback_stream_state.hpp  回调版 SSE/WS 状态机（#if 0 冻结，仅教学参考，不参与编译）
 ```
 
-回调版与协程版共用 `http_codec.hpp`、`chat_business.hpp`、`http_delivery.hpp`、`realtime.hpp` 与内核操作槽，只有连接状态机不同。
+回调版与协程版共用编解码、业务、静态交付、实时协议与内核操作槽，只有连接状态机不同。
+
+
 
 ## 目录结构
 
 | 路径 | 说明 |
 |---|---|
-| `chat_server.cpp` | 回调版入口与聊天路由 |
-| `chat_server_co.cpp` | C++20 协程版入口 |
-| `chat_server_mp.cpp` | 多进程实验入口 |
-| `http_server.hpp` | 回调版连接处理、路由、流式响应 |
-| `co_http_server.hpp` | 协程版连接处理 |
-| `http_codec.hpp` | HTTP 请求解析与响应写出 |
-| `io_context.hpp` | epoll 事件循环、异步读写、定时、取消 |
-| `chat_business.hpp` | 消息缓冲、长轮询广播、SQLite |
-| `realtime.hpp` / `ws_hub.hpp` | SSE 与 WebSocket 协议 |
-| `http_delivery.hpp` / `metrics.hpp` | 静态资源交付与指标 |
+| `include/co_http/` | 公共头文件（协议、内核、业务、实时推送、TLS） |
+| `src/` | 三个服务器入口与两个示例程序 |
+| `legacy/` | 冻结的回调版流式状态机（`#if 0`，不参与编译） |
+| `third_party/bearssl/` | 第三方 BearSSL 头文件（历史保留，未参与构建） |
 | `static/` | 聊天前端 |
 | `tests/` | 单元测试、协议测试、稳定性测试、压测脚本 |
+| `docs/test/`、`docs/ci/` | 仅保留测试与 CI 文档 |
 | `tools/ci.py` | 构建、测试、ASan、压测的统一入口 |
 | `deploy/` | Dockerfile、systemd 服务文件 |
-| `docs/` | 机制分析、架构图、演进设计、阶段总结 |
-| `include/bearssl/` | 第三方 TLS 库头文件 |
+
+
 
 ## 环境要求
 
@@ -72,6 +81,8 @@ chat_server_mp.cpp   多进程实验入口
 - `wrk`（可选，压测用）
 
 已在 GCC 13.3 / Ubuntu 24.04 与 GCC 14.3 / Ubuntu 22.04 下验证。
+
+
 
 ## 构建
 
@@ -90,32 +101,38 @@ cmake --build build -j
 
 | 产物 | 说明 |
 |---|---|
-| `build/chat_server` | 回调版，默认 |
-| `build/chat_server_co` | C++20 协程版，支持 `--selftest` |
+| `build/chat_server` | 回调版，HTTP 协议基线（不含 SSE/WS） |
+| `build/chat_server_co` | C++20 协程版，默认产品，支持 `--selftest` |
 | `build/chat_server_mp` | 多进程实验版，支持 `--workers N` |
+
+
 
 ## 运行
 
 ```bash
 cd build
-./chat_server
+./chat_server_co
 ```
 
 默认监听 `0.0.0.0:8080`，静态目录为相对路径 `../static`。浏览器访问：
 
 ```text
 http://127.0.0.1:8080
+使用两台浏览器对话
 ```
 
 常用启动方式：
 
 ```bash
-# 指定端口与静态目录
-PORT=9090 STATIC_ROOT=../static ./chat_server
+# 指定端口与静态目录（默认协程版）
+PORT=9090 STATIC_ROOT=../static ./chat_server_co
 
-# 协程版
+# 协程版（默认产品，含 SSE/WebSocket）
 ./chat_server_co
 ./chat_server_co --selftest
+
+# 回调版（仅 HTTP/1.1 基线；/events 与 /ws 返回 501）
+./chat_server
 
 # 多进程实验：N 个子进程通过 SO_REUSEPORT 共享端口
 ./chat_server_mp --workers 4
@@ -124,10 +141,12 @@ PORT=9090 STATIC_ROOT=../static ./chat_server
 启用 TLS（需要证书与私钥）：
 
 ```bash
-TLS_CERT=/path/to/cert.pem TLS_KEY=/path/to/key.pem ./chat_server
+TLS_CERT=/path/to/cert.pem TLS_KEY=/path/to/key.pem ./chat_server_co
 ```
 
 此时访问 `https://127.0.0.1:8080`。
+
+
 
 ## 配置
 
@@ -147,6 +166,8 @@ TLS_CERT=/path/to/cert.pem TLS_KEY=/path/to/key.pem ./chat_server
 | `WRITE_TIMEOUT_MS` | `10000` | 响应写超时 |
 | `POLL_TIMEOUT_MS` | `3000` | 长轮询挂起时长 |
 | `SSE_HEARTBEAT_MS` | `15000` | SSE 心跳间隔 |
+
+
 
 ## 测试
 
@@ -200,7 +221,9 @@ wrk -t2 -c100 -d10s -H "Connection: close" http://127.0.0.1:8080/
 | Requests/sec | 698.49 |
 | Transfer/sec | 2.89 MB |
 
-当前版本的压测与对照数据见 [P1–P4 阶段总结](docs/p1-p4-phase-summary.md)。
+当前版本的压测与对照数据保存在本地 `notes/`（设计文档不入库）。
+
+
 
 ## 部署
 
@@ -232,9 +255,12 @@ curl -s http://127.0.0.1:8080/healthz
 ## 已知限制
 
 - 仅支持 Linux；Windows 下只能编辑代码。
+- 回调版的 SSE/WebSocket 状态机已冻结到 `legacy/callback_stream_state.hpp`，只作教学参考；实时推送只维护协程版。
 - 多进程版本中各 worker 的内存状态彼此独立，聊天消息与在线状态不共享，仅用于 `SO_REUSEPORT` 分流实验。
 - 前端为原生实现，不包含账号、多房间、文件上传等完整 IM 功能。
-- 协程版与回调版共用业务代码，但连接处理各有一份实现。
+- 协程版与回调版共用内核与业务代码，但连接处理各有一份实现。
+
+
 
 ## 致谢与许可
 

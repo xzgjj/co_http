@@ -9,7 +9,7 @@
 #include <string>
 #include <string_view>
 
-#include "string_map.hpp"
+#include "co_http/string_map.hpp"
 
 namespace realtime {
 

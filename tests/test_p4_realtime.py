@@ -1,7 +1,8 @@
 """P4 实时推送：SSE（text/event-stream）与 WebSocket（握手/回显/ping-pong/close）。
 
-运行（默认回调版）：python3 tests/test_p4_realtime.py -v
-协程版：CHAT_SERVER_BIN=$PWD/build/chat_server_co python3 tests/test_p4_realtime.py -v
+只对协程版运行（回调版实时状态机已冻结）：
+python3 tests/test_p4_realtime.py -v
+CHAT_SERVER_BIN=$PWD/build/chat_server_co python3 tests/test_p4_realtime.py -v
 """
 import base64
 import hashlib

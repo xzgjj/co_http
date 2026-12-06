@@ -4,8 +4,8 @@
 
 | 目标 | 说明 |
 |---|---|
-| `build/chat_server` | 回调版（P0/P1 基线；默认） |
-| `build/chat_server_co` | C++20 协程版（P2；功能等价，含 `--selftest`） |
+| `build/chat_server` | 回调版（HTTP 协议基线，不含 SSE/WS） |
+| `build/chat_server_co` | C++20 协程版（默认产品，含 SSE/WS 与 `--selftest`） |
 
 两版共用配置（环境变量）：`PORT`、`STATIC_ROOT`、`MAX_HEADER`、`MAX_URL`、
 `MAX_BODY`、`MAX_CONN`、`REQUEST_TIMEOUT_MS`、`WRITE_TIMEOUT_MS`、`POLL_TIMEOUT_MS`。

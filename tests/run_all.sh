@@ -24,7 +24,7 @@ run_suite "P0-callback"        python3 tests/test_p0_stability.py
 run_suite "P1-callback"        python3 tests/test_p1_protocol.py
 run_suite "P3-callback"        python3 tests/test_p3_delivery.py
 run_suite "P4-persistence"     python3 tests/test_p4_persistence.py
-run_suite "P4-realtime"         python3 tests/test_p4_realtime.py
+# 回调版实时推送已冻结（/events、/ws 返回 501），P4-realtime 只跑协程版。
 run_suite "P5-frontend"         python3 tests/test_p5_frontend.py
 run_suite "P5-tls"             python3 tests/test_p5_tls.py
 run_suite "P0-coroutine"       env CHAT_SERVER_BIN="$ROOT/build/chat_server_co" python3 tests/test_p0_stability.py

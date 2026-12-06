@@ -18,12 +18,14 @@
 #include <utility>
 #include <vector>
 
-#include "co_io.hpp"
-#include "expected.hpp"
-#include "http_server.hpp" // 复用 config / http_method / http_codec
-#include "io_context.hpp"
-#include "task.hpp"
-#include "ws_hub.hpp"
+#include "co_http/chat_business.hpp" // 实时推送复用聊天 hub
+#include "co_http/co_io.hpp"
+#include "co_http/expected.hpp"
+#include "co_http/http_server.hpp" // 复用 config / http_method / http_codec
+#include "co_http/io_context.hpp"
+#include "co_http/realtime.hpp" // SSE / WebSocket 协议
+#include "co_http/task.hpp"
+#include "co_http/ws_hub.hpp"
 
 struct co_request {
     http_method method = http_method::UNKNOWN;

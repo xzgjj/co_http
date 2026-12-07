@@ -6,6 +6,7 @@
 import gzip
 import json
 import os
+import time
 import unittest
 
 from tests.support import harness
@@ -90,7 +91,13 @@ class TestObservability(DeliveryBase):
         before = json.loads(self.get(b"/metrics")[2])
         for _ in range(3):
             self.get(b"/healthz")
-        after = json.loads(self.get(b"/metrics")[2])
+        # 指标在响应写完后递增；ASan 下写完成回调可能晚于客户端读到响应。
+        after = before
+        for _ in range(200):
+            after = json.loads(self.get(b"/metrics")[2])
+            if after["requests_total"] >= before["requests_total"] + 3:
+                break
+            time.sleep(0.01)
         self.assertGreaterEqual(after["requests_total"], before["requests_total"] + 3)
         self.assertIn("active_connections", after)
         self.assertIn("uptime_s", after)

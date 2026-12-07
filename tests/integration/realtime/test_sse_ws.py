@@ -207,11 +207,12 @@ class TestWebSocket(RealtimeBase):
     def test_handshake_echo_ping_close(self):
         ws = self.open_ws()
         try:
-            ws.send(OP_TEXT, b"hello-ws")
-            fin, opcode, payload = ws.recv()
+            payload = b'{"user":"ws","content":"hello-ws"}'
+            ws.send(OP_TEXT, payload)
+            fin, opcode, got = ws.recv()
             self.assertTrue(fin)
             self.assertEqual(opcode, OP_TEXT)
-            self.assertEqual(payload, b"hello-ws")
+            self.assertEqual(got, payload)
 
             ws.send(OP_PING, b"p")
             fin, opcode, payload = ws.recv()
@@ -229,17 +230,29 @@ class TestWebSocket(RealtimeBase):
         ws1 = self.open_ws()
         ws2 = self.open_ws()
         try:
-            ws1.send(OP_TEXT, b"broadcast-x")
-            fin, opcode, payload = ws1.recv()
+            payload = b'{"user":"ws1","content":"broadcast-x"}'
+            ws1.send(OP_TEXT, payload)
+            fin, opcode, got = ws1.recv()
             self.assertEqual(opcode, OP_TEXT)
-            self.assertEqual(payload, b"broadcast-x")
+            self.assertEqual(got, payload)
             # 另一个 WS 客户端应收到同一条消息
-            fin, opcode, payload = ws2.recv(timeout=3.0)
+            fin, opcode, got = ws2.recv(timeout=3.0)
             self.assertEqual(opcode, OP_TEXT)
-            self.assertEqual(payload, b"broadcast-x")
+            self.assertEqual(got, payload)
         finally:
             ws1.sock.close()
             ws2.sock.close()
+        self.assertTrue(self.srv.alive())
+
+    def test_invalid_json_closes_with_1007(self):
+        ws = self.open_ws()
+        try:
+            ws.send(OP_TEXT, b"not-json")
+            fin, opcode, payload = ws.recv()
+            self.assertEqual(opcode, OP_CLOSE)
+            self.assertEqual(int.from_bytes(payload[:2], "big"), 1007)
+        finally:
+            ws.sock.close()
         self.assertTrue(self.srv.alive())
 
     def test_ws_message_reaches_long_poll(self):
@@ -278,6 +291,21 @@ class TestWebSocket(RealtimeBase):
         finally:
             ws.sock.close()
             s.close()
+
+    def test_http_send_reaches_ws_once(self):
+        ws = self.open_ws()
+        try:
+            harness.post(self.srv.port, "/send",
+                         b'{"user":"http","content":"from-http"}')
+            fin, opcode, got = ws.recv(timeout=3.0)
+            self.assertEqual(opcode, OP_TEXT)
+            self.assertIn(b'"from-http"', got)
+            # 单一发布路径：不允许 WS 再 echo 第二次
+            ws.sock.settimeout(0.4)
+            with self.assertRaises(socket.timeout):
+                ws.recv(timeout=0.4)
+        finally:
+            ws.sock.close()
 
     def test_bad_upgrade_is_400(self):
         status, _, _ = harness.get(self.srv.port, b"/ws")

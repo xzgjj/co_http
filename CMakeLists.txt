@@ -49,6 +49,18 @@ add_executable(realtime_tests tests/unit/realtime/test_realtime.cpp)
 target_include_directories(realtime_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME realtime_tests COMMAND realtime_tests)
 
+add_executable(ws_outbox_tests tests/unit/realtime/test_ws_outbox.cpp)
+target_include_directories(ws_outbox_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME ws_outbox_tests COMMAND ws_outbox_tests)
+
+add_executable(tls_config_tests tests/unit/tls/test_tls_config.cpp)
+target_include_directories(tls_config_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME tls_config_tests COMMAND tls_config_tests)
+
+add_executable(hub_storage_tests tests/unit/chat/test_hub_storage.cpp)
+target_include_directories(hub_storage_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME hub_storage_tests COMMAND hub_storage_tests)
+
 # ---- P2 协程版（C++20，仅该 target 开启，不改全局标准） ----
 if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/chat_server_co.cpp)
     add_executable(chat_server_co src/chat_server_co.cpp)

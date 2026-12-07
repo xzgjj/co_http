@@ -27,12 +27,19 @@ PY_TESTS = [
     "tests.integration.http.test_http_delivery",
     "tests.integration.chat.test_chat_persistence",
     "tests.integration.realtime.test_sse_ws",
+    "tests.integration.realtime.test_ws_backpressure",
     "tests.integration.frontend.test_frontend",
     "tests.integration.tls.test_tls",
+    "tests.integration.tls.test_wss",
 ]
 
-# 回调版已冻结 SSE/WebSocket，实时推送用例只对协程版运行。
-CALLBACK_TESTS = [t for t in PY_TESTS if not t.endswith("test_sse_ws")]
+# 回调版已冻结 SSE/WebSocket，实时推送与 TLS 完整化用例只对协程版运行。
+CO_ONLY_TESTS = {
+    "tests.integration.realtime.test_sse_ws",
+    "tests.integration.realtime.test_ws_backpressure",
+    "tests.integration.tls.test_wss",
+}
+CALLBACK_TESTS = [t for t in PY_TESTS if t not in CO_ONLY_TESTS]
 
 
 def run(cmd, env=None, tail=2500):

@@ -42,6 +42,9 @@ UNIT_META = {
     "unit/http/test_http_codec.cpp": ("codec_tests", "HTTP 编解码"),
     "unit/core/test_timer_wheel.cpp": ("timer_tests", "时间轮到期/取消/迁移"),
     "unit/realtime/test_realtime.cpp": ("realtime_tests", "SHA1/Base64/帧/SSE 格式"),
+    "unit/realtime/test_ws_outbox.cpp": ("ws_outbox_tests", "有界 outbox/控制帧优先/慢消费者策略"),
+    "unit/tls/test_tls_config.cpp": ("tls_config_tests", "SNI 列表/重复 host/ALPN 取值"),
+    "unit/chat/test_hub_storage.cpp": ("hub_storage_tests", "SQLite 主键/增量补齐幂等"),
 }
 
 # 相对 tests/ 的路径 → (Scope, 备注)；Args 由路径自动生成 `python3 -m tests.<module> -v`
@@ -49,11 +52,13 @@ PY_META = {
     "integration/stability/test_server_stability.py": ("integration/stability", "崩溃、超限、slowloris、EMFILE"),
     "integration/http/test_http_protocol.py": ("integration/http/protocol", "HTTP/1.1 方法/头/keep-alive/pipelining"),
     "integration/http/test_http_delivery.py": ("integration/http/delivery", "ETag/304、gzip、sendfile、writev"),
-    "integration/chat/test_chat_persistence.py": ("integration/chat", "SQLite 落库与重启恢复"),
-    "integration/realtime/test_sse_ws.py": ("integration/realtime", "SSE/WS 仅协程版"),
-    "integration/runtime/test_multiprocess.py": ("integration/runtime", "SO_REUSEPORT 分流实验"),
+    "integration/chat/test_chat_persistence.py": ("integration/chat", "SQLite 落库/重启恢复/id 游标"),
+    "integration/realtime/test_sse_ws.py": ("integration/realtime", "SSE/WS 握手、单发布路径、1007"),
+    "integration/realtime/test_ws_backpressure.py": ("integration/realtime/backpressure", "慢客户端关闭/正常客户端全量/指标"),
+    "integration/runtime/test_multiprocess.py": ("integration/runtime", "共享 SQLite、跨 worker 长轮询/SSE/WS、进程清理"),
     "integration/frontend/test_frontend.py": ("integration/frontend", "前端接线与无第三方 CDN"),
     "integration/tls/test_tls.py": ("integration/tls", "TLS 握手与 HTTPS"),
+    "integration/tls/test_wss.py": ("integration/tls/complete", "SNI 双证书/ALPN/WSS/close_notify"),
 }
 
 

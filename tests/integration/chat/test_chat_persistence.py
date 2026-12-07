@@ -63,12 +63,12 @@ class TestSQLitePersistence(unittest.TestCase):
     def test_cursor_continues_after_restart(self):
         harness.post(self.srv.port, "/send", b'{"user":"u1","content":"first"}')
         self.restart()
-        # 重启后：system(0) + first(1)，所以 first=2 应当挂起；发一条新消息后可立刻取到
+        # SPEC-C：有持久化历史时不再插入内存 system 消息；重启后 first 在本地索引 0。
         status, _, body = harness.post(
             self.srv.port, "/send", b'{"user":"u2","content":"second"}'
         )
         self.assertEqual(status, 200)
-        messages = self.recv_messages(2)
+        messages = self.recv_messages(1)
         self.assertEqual(len(messages), 1)
         self.assertEqual(messages[0]["content"], "second")
 

@@ -17,13 +17,13 @@ def available():
     return openssl_bin() is not None
 
 
-def make_cert(directory, cn="localhost", days=2):
-    """在 directory 下生成自签 cert.pem / key.pem，返回 (cert, key)。"""
+def make_cert(directory, cn="localhost", days=2, prefix="cert"):
+    """在 directory 下生成自签 <prefix>.pem / <prefix>.key，返回 (cert, key)。"""
     binary = openssl_bin()
     if not binary:
         raise RuntimeError("需要 openssl CLI 生成测试证书")
-    cert = os.path.join(directory, "cert.pem")
-    key = os.path.join(directory, "key.pem")
+    cert = os.path.join(directory, prefix + ".pem")
+    key = os.path.join(directory, prefix + ".key")
     subprocess.run(
         [binary, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
          "-keyout", key, "-out", cert, "-days", str(days), "-subj", "/CN=" + cn],

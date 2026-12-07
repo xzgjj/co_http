@@ -81,6 +81,26 @@ class TestTLS(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, b"OK")
 
+    def test_connection_close_sends_close_notify(self):
+        sock = self.tls_socket()
+        try:
+            sock.sendall(
+                b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            data = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            self.assertIn(b"200", data.split(b"\r\n", 1)[0])
+            # unwrap 会校验双方 close_notify；服务端未发会在这里失败/超时。
+            raw = sock.unwrap()
+            raw.close()
+        finally:
+            sock.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

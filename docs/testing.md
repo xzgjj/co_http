@@ -23,10 +23,10 @@
 | `integration/realtime/backpressure` | integration | `python3` | `python3 -m tests.integration.realtime.test_ws_backpressure -v` | cases=1; 慢客户端关闭/正常客户端全量/指标 |
 | `integration/runtime` | integration | `python3` | `python3 -m tests.integration.runtime.test_multiprocess -v` | cases=3; 共享 SQLite、跨 worker 长轮询/SSE/WS、进程清理 |
 | `integration/stability` | integration | `python3` | `python3 -m tests.integration.stability.test_server_stability -v` | cases=13; 崩溃、超限、slowloris、EMFILE |
-| `integration/tls` | integration | `python3` | `python3 -m tests.integration.tls.test_tls -v` | cases=3; TLS 握手与 HTTPS |
+| `integration/tls` | integration | `python3` | `python3 -m tests.integration.tls.test_tls -v` | cases=4; TLS 握手与 HTTPS |
 | `integration/tls/complete` | integration | `python3` | `python3 -m tests.integration.tls.test_wss -v` | cases=5; SNI 双证书/ALPN/WSS/close_notify |
 | `perf` | stress | `python3` | `python3 -m tests.perf.stress` | scenario=1; 连接/吞吐压测场景，非 unittest 用例 |
-| **合计** | — | — | — | cases=107; checks=146; selftest=1; scenario=1 |
+| **合计** | — | — | — | cases=108; checks=146; selftest=1; scenario=1 |
 <!-- TEST-MATRIX:END -->
 
 ## 目录结构（当前）

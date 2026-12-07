@@ -66,7 +66,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
         std::weak_ptr<http_connection_handler> m_holder;
         std::vector<std::pair<std::string, std::string>> m_extra_headers;
         string_map headers; // 请求头（业务读取 If-None-Match / Accept-Encoding 等）
-        int m_status = 0;    // 访问日志/指标用
+        int m_status = 0;   // 访问日志/指标用
         size_t m_bytes = 0;
         std::string m_body_out; // 响应正文（与头部拆分，写时用 writev）
         int m_file_fd = -1;     // sendfile 源文件 fd
@@ -76,9 +76,8 @@ struct http_server : std::enable_shared_from_this<http_server> {
             m_extra_headers.emplace_back(std::move(key), std::move(value));
         }
 
-        void write_response(
-            int status, std::string_view content,
-            std::string_view content_type = "text/plain;charset=utf-8") {
+        void write_response(int status, std::string_view content,
+                            std::string_view content_type = "text/plain;charset=utf-8") {
             auto *w = m_res_writer;
             w->begin_header(status);
             w->write_header("Server", "co_http");
@@ -98,8 +97,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
         }
 
         // 静态文件：值只写头部，正文交给 sendfile（零拷贝）。
-        void write_file_response(int status, int fd, size_t size,
-                                 std::string_view content_type) {
+        void write_file_response(int status, int fd, size_t size, std::string_view content_type) {
             auto *w = m_res_writer;
             w->begin_header(status);
             w->write_header("Server", "co_http");
@@ -188,8 +186,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
         }
     };
 
-    struct http_connection_handler
-        : std::enable_shared_from_this<http_connection_handler> {
+    struct http_connection_handler : std::enable_shared_from_this<http_connection_handler> {
         async_file m_conn;
         bytes_buffer m_readbuf{8192};
         http_request_parser<> m_req_parser;
@@ -201,6 +198,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
 
         stop_source m_request_deadline;
         stop_source m_write_deadline;
+        stop_source m_tls_shutdown_stop;
         std::chrono::steady_clock::time_point m_request_start{};
 
         std::string m_pending; // 流水线剩余字节
@@ -225,8 +223,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
             m_conn = async_file{connfd};
             if (tls().enabled()) {
                 m_conn.adopt_tls(tls().new_ssl(connfd));
-                m_conn.async_tls_handshake([self = shared_from_this()](
-                    expected<int> ret) {
+                m_conn.async_tls_handshake([self = shared_from_this()](expected<int> ret) {
                     if (ret.error()) {
                         return self->close_conn();
                     }
@@ -265,9 +262,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
             m_request.m_holder = shared_from_this();
             m_request.m_tls = m_conn.tls_enabled();
             m_request.m_res_writer = &m_res_writer;
-            m_request.m_resume = [self = shared_from_this()] {
-                self->write_out_response();
-            };
+            m_request.m_resume = [self = shared_from_this()] { self->write_out_response(); };
 
             auto &conf = m_server->m_conf;
             m_request_start = std::chrono::steady_clock::now();
@@ -295,18 +290,17 @@ struct http_server : std::enable_shared_from_this<http_server> {
             if (m_dead) {
                 return;
             }
-            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::steady_clock::now() - m_request_start)
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                                    m_request_start)
                                   .count();
             auto &m = metrics();
             ++m.requests;
             m.bytes_sent.fetch_add(m_request.m_bytes);
             std::fprintf(stderr, "[access] %s %s %d %zuB %lldms\n",
-                         std::string(http_method_name(m_request.method)).c_str(),
-                         m_request.path.c_str(), m_request.m_status,
-                         m_request.m_bytes, static_cast<long long>(elapsed_ms));
+                         std::string(http_method_name(m_request.method)).c_str(), m_request.path.c_str(),
+                         m_request.m_status, m_request.m_bytes, static_cast<long long>(elapsed_ms));
             if (!m_keep_alive) {
-                return close_conn();
+                return close_conn(true);
             }
             start_request();
         }
@@ -315,18 +309,16 @@ struct http_server : std::enable_shared_from_this<http_server> {
             if (m_dead) {
                 return;
             }
-            m_conn.async_read(
-                m_readbuf,
-                [self = shared_from_this()](expected<size_t> ret) {
-                    if (ret.error()) {
-                        return self->close_conn();
-                    }
-                    size_t n = ret.value();
-                    if (n == 0) {
-                        return self->close_conn();
-                    }
-                    self->feed(self->m_readbuf.subspan(0, n));
-                });
+            m_conn.async_read(m_readbuf, [self = shared_from_this()](expected<size_t> ret) {
+                if (ret.error()) {
+                    return self->close_conn();
+                }
+                size_t n = ret.value();
+                if (n == 0) {
+                    return self->close_conn();
+                }
+                self->feed(self->m_readbuf.subspan(0, n));
+            });
         }
 
         // 喂入一段字节；可能完成一个请求（可能带流水线剩余），也可能继续读。
@@ -375,14 +367,12 @@ struct http_server : std::enable_shared_from_this<http_server> {
                 return fail(400, "400 Bad Request");
             }
 
-            bool expects_body = method == http_method::POST ||
-                                method == http_method::PUT ||
-                                method == http_method::PATCH;
+            bool expects_body =
+                method == http_method::POST || method == http_method::PUT || method == http_method::PATCH;
             if (expects_body && !m_req_parser.cl_present()) {
                 return fail(411, "411 Length Required");
             }
-            if (m_req_parser.content_length() > conf.max_body ||
-                m_req_parser.body().size() > conf.max_body) {
+            if (m_req_parser.content_length() > conf.max_body || m_req_parser.body().size() > conf.max_body) {
                 return fail(413, "413 Payload Too Large");
             }
 
@@ -421,8 +411,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
             }
         }
 
-        static bool header_has_token(string_map const &headers, char const *name,
-                                     char const *token) {
+        static bool header_has_token(string_map const &headers, char const *name, char const *token) {
             auto it = headers.find(name);
             if (it == headers.end()) {
                 return false;
@@ -436,8 +425,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
             return value.find(token) != std::string::npos;
         }
 
-        static bool compute_keep_alive(std::string const &version,
-                                       string_map const &headers) {
+        static bool compute_keep_alive(std::string const &version, string_map const &headers) {
             if (header_has_token(headers, "connection", "close")) {
                 return false;
             }
@@ -457,8 +445,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
             m_write_deadline = stop_source::make();
             io_context::get().set_timeout(
                 std::chrono::milliseconds(m_server->m_conf.write_timeout_ms),
-                [self = shared_from_this()] { self->close_conn(); },
-                m_write_deadline);
+                [self = shared_from_this()] { self->close_conn(); }, m_write_deadline);
         }
 
         void clear_write_deadline() {
@@ -481,17 +468,16 @@ struct http_server : std::enable_shared_from_this<http_server> {
                 ++metrics().sendfile_calls;
                 int fd = m_request.m_file_fd;
                 size_t size = m_request.m_file_size;
-                do_write(m_res_writer.buffer(), [self = shared_from_this(), fd, size,
-                                                 finish = std::move(finish)]() mutable {
-                    self->do_sendfile(fd, size, 0, std::move(finish));
-                });
+                do_write(m_res_writer.buffer(),
+                         [self = shared_from_this(), fd, size, finish = std::move(finish)]() mutable {
+                             self->do_sendfile(fd, size, 0, std::move(finish));
+                         });
                 return;
             }
             if (!m_request.m_body_out.empty() && !m_request.head) {
                 ++metrics().writev_calls;
                 do_writev(m_res_writer.buffer(),
-                          bytes_const_view{m_request.m_body_out.data(),
-                                           m_request.m_body_out.size()},
+                          bytes_const_view{m_request.m_body_out.data(), m_request.m_body_out.size()},
                           std::move(finish));
                 return;
             }
@@ -503,34 +489,30 @@ struct http_server : std::enable_shared_from_this<http_server> {
                 return;
             }
             arm_write_deadline();
-            m_conn.async_write(
-                buffer,
-                [self = shared_from_this(), buffer,
-                 on_done = std::move(on_done)](expected<size_t> ret) mutable {
-                    if (ret.error()) {
-                        return self->close_conn();
-                    }
-                    size_t n = ret.value();
-                    if (n >= buffer.size()) {
-                        self->clear_write_deadline();
-                        on_done();
-                        return;
-                    }
-                    self->do_write(buffer.subspan(n), std::move(on_done));
-                });
+            m_conn.async_write(buffer, [self = shared_from_this(), buffer,
+                                        on_done = std::move(on_done)](expected<size_t> ret) mutable {
+                if (ret.error()) {
+                    return self->close_conn();
+                }
+                size_t n = ret.value();
+                if (n >= buffer.size()) {
+                    self->clear_write_deadline();
+                    on_done();
+                    return;
+                }
+                self->do_write(buffer.subspan(n), std::move(on_done));
+            });
         }
 
         // 头 + 正文一次 writev 发出；短写时继续写剩余部分。
-        void do_writev(bytes_const_view header, bytes_const_view body,
-                       callback<> on_done) {
+        void do_writev(bytes_const_view header, bytes_const_view body, callback<> on_done) {
             if (m_dead) {
                 return;
             }
             arm_write_deadline();
             m_conn.async_writev(
                 header, body,
-                [self = shared_from_this(), header, body,
-                 on_done = std::move(on_done)](expected<size_t> ret) mutable {
+                [self = shared_from_this(), header, body, on_done = std::move(on_done)](expected<size_t> ret) mutable {
                     if (ret.error()) {
                         return self->close_conn();
                     }
@@ -542,8 +524,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
                         return;
                     }
                     if (n >= header.size()) {
-                        self->do_writev(bytes_const_view{}, body.subspan(n - header.size()),
-                                        std::move(on_done));
+                        self->do_writev(bytes_const_view{}, body.subspan(n - header.size()), std::move(on_done));
                     } else {
                         self->do_writev(header.subspan(n), body, std::move(on_done));
                     }
@@ -561,25 +542,24 @@ struct http_server : std::enable_shared_from_this<http_server> {
                 return;
             }
             arm_write_deadline();
-            m_conn.async_sendfile(
-                in_fd, static_cast<off_t>(offset), total - offset,
-                [self = shared_from_this(), in_fd, total, offset,
-                 on_done = std::move(on_done)](expected<size_t> ret) mutable {
-                    if (ret.error()) {
-                        return self->close_conn();
-                    }
-                    size_t n = ret.value();
-                    if (n == 0) {
-                        return self->close_conn();
-                    }
-                    size_t next = offset + n;
-                    if (next >= total) {
-                        self->clear_write_deadline();
-                        on_done();
-                        return;
-                    }
-                    self->do_sendfile(in_fd, total, next, std::move(on_done));
-                });
+            m_conn.async_sendfile(in_fd, static_cast<off_t>(offset), total - offset,
+                                  [self = shared_from_this(), in_fd, total, offset,
+                                   on_done = std::move(on_done)](expected<size_t> ret) mutable {
+                                      if (ret.error()) {
+                                          return self->close_conn();
+                                      }
+                                      size_t n = ret.value();
+                                      if (n == 0) {
+                                          return self->close_conn();
+                                      }
+                                      size_t next = offset + n;
+                                      if (next >= total) {
+                                          self->clear_write_deadline();
+                                          on_done();
+                                          return;
+                                      }
+                                      self->do_sendfile(in_fd, total, next, std::move(on_done));
+                                  });
         }
 
         // 错误响应：写完即关闭连接。
@@ -589,8 +569,7 @@ struct http_server : std::enable_shared_from_this<http_server> {
             }
             m_dead = true;
             ++metrics().errors;
-            std::fprintf(stderr, "[access] FAIL %s %d\n",
-                         m_request.path.c_str(), status);
+            std::fprintf(stderr, "[access] FAIL %s %d\n", m_request.path.c_str(), status);
             if (m_request_deadline) {
                 m_request_deadline.request_stop();
                 m_request_deadline = {};
@@ -608,14 +587,14 @@ struct http_server : std::enable_shared_from_this<http_server> {
             m_res_writer.write_body(message);
 
             bytes_const_view buffer = m_res_writer.buffer();
-            m_conn.async_write(buffer, [self = shared_from_this()](
-                                           expected<size_t> ret) {
+            m_conn.async_write(buffer, [self = shared_from_this()](expected<size_t> ret) {
                 (void)ret;
                 self->m_conn.close_now();
             });
         }
 
-        void close_conn() {
+        // graceful=true 只用于正常响应结束；超时/错误/RST 直接 close。
+        void close_conn(bool graceful = false) {
             if (m_dead) {
                 return;
             }
@@ -630,6 +609,21 @@ struct http_server : std::enable_shared_from_this<http_server> {
             }
             m_request.m_resume = nullptr;
             m_request.m_res_writer = nullptr;
+            if (graceful && m_conn.tls_enabled()) {
+                m_tls_shutdown_stop = stop_source::make();
+                if (tls().shutdown_timeout_ms() > 0) {
+                    io_context::get().set_timeout(
+                        std::chrono::milliseconds(tls().shutdown_timeout_ms()),
+                        [stop = m_tls_shutdown_stop] { stop.request_stop(); }, m_tls_shutdown_stop);
+                }
+                m_conn.async_tls_shutdown(
+                    [self = shared_from_this()](expected<int>) {
+                        self->m_tls_shutdown_stop.request_stop();
+                        self->m_conn.close_now();
+                    },
+                    m_tls_shutdown_stop);
+                return;
+            }
             m_conn.close_now();
         }
     };
@@ -656,33 +650,29 @@ struct http_server : std::enable_shared_from_this<http_server> {
     }
 
     void do_accept() {
-        m_listening.async_accept(
-            m_addr, [self = shared_from_this()](expected<int> ret) {
-                if (ret.error()) {
-                    int err = ret.error();
-                    if (err == -EAGAIN || err == -EINTR) {
-                        return self->do_accept();
-                    }
-                    if (err == -EMFILE || err == -ENFILE) {
-                        std::fprintf(stderr, "[http] accept: %s, retry in 100ms\n",
-                                     strerror(-err));
-                        self->m_accept_backoff = stop_source::make();
-                        io_context::get().set_timeout(
-                            100ms, [self] { self->do_accept(); },
-                            self->m_accept_backoff);
-                        return;
-                    }
-                    std::fprintf(stderr, "[http] accept error: %s\n", strerror(-err));
+        m_listening.async_accept(m_addr, [self = shared_from_this()](expected<int> ret) {
+            if (ret.error()) {
+                int err = ret.error();
+                if (err == -EAGAIN || err == -EINTR) {
                     return self->do_accept();
                 }
-
-                int connfd = ret.value();
-                if (*self->m_active >= self->m_conf.max_conn) {
-                    close(connfd);
-                    return self->do_accept();
+                if (err == -EMFILE || err == -ENFILE) {
+                    std::fprintf(stderr, "[http] accept: %s, retry in 100ms\n", strerror(-err));
+                    self->m_accept_backoff = stop_source::make();
+                    io_context::get().set_timeout(100ms, [self] { self->do_accept(); }, self->m_accept_backoff);
+                    return;
                 }
-                http_connection_handler::make()->do_start(self.get(), connfd);
+                std::fprintf(stderr, "[http] accept error: %s\n", strerror(-err));
                 return self->do_accept();
-            });
+            }
+
+            int connfd = ret.value();
+            if (*self->m_active >= self->m_conf.max_conn) {
+                close(connfd);
+                return self->do_accept();
+            }
+            http_connection_handler::make()->do_start(self.get(), connfd);
+            return self->do_accept();
+        });
     }
 };

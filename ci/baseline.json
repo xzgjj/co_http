@@ -112,6 +112,7 @@
       "tests/integration/http/test_http_protocol.py": 224,
       "tests/integration/realtime/__init__.py": 0,
       "tests/integration/realtime/test_sse_ws.py": 288,
+      "tests/integration/realtime/test_ws_backpressure.py": 115,
       "tests/integration/runtime/__init__.py": 0,
       "tests/integration/runtime/test_multiprocess.py": 100,
       "tests/integration/stability/__init__.py": 0,

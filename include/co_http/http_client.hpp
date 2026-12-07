@@ -19,6 +19,7 @@
 #include "co_http/expected.hpp"
 #include "co_http/stop_source.hpp"
 #include "co_http/http_codec.hpp"
+#include "co_http/io_context.hpp"   // async_file / address_resolver 的定义来源
 
 //客户端主体。URL 解析 + 连接池调度
 struct http_client : std::enable_shared_from_this<http_client> {

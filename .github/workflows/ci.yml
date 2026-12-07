@@ -5,15 +5,30 @@ on:
   pull_request:
 
 jobs:
-  build-test-stress:
+  gate:
     runs-on: ubuntu-latest
+    env:
+      CI_ACTOR: ${{ github.actor }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake g++ python3 zlib1g-dev libssl-dev libsqlite3-dev
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ python3 zlib1g-dev libssl-dev libsqlite3-dev \
+            clang-format clang-tidy openssl
 
-      - name: Unified CI (build + unit/integration + ASan + stress)
-        run: python3 tools/ci.py ci
+      - name: Resolve diff base
+        id: base
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Unified CI gate (docs + code + build + unit/integration + ASan/UBSan + stress)
+        run: python3 ci/run.py --profile full --base "${{ steps.base.outputs.base }}"

@@ -1,0 +1,27 @@
+name: ci-deep
+
+# TSan 深检：运行时长与 socket 场景更适合夜间；也可手动触发。
+on:
+  schedule:
+    - cron: "0 18 * * *"   # UTC 18:00 = CST 02:00
+  workflow_dispatch:
+
+jobs:
+  tsan:
+    runs-on: ubuntu-latest
+    env:
+      CI_ACTOR: nightly
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ python3 zlib1g-dev libssl-dev libsqlite3-dev \
+            clang-format clang-tidy openssl
+
+      - name: Deep CI (TSan build + unit + protocol smoke)
+        run: python3 ci/run.py --profile deep --base HEAD

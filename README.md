@@ -65,8 +65,8 @@ legacy/callback_stream_state.hpp  回调版 SSE/WS 状态机（#if 0 冻结，�
 | `third_party/bearssl/` | 第三方 BearSSL 头文件（历史保留，未参与构建） |
 | `static/` | 聊天前端 |
 | `tests/` | 单元测试、协议测试、稳定性测试、压测脚本 |
-| `docs/test/`、`docs/ci/` | 仅保留测试与 CI 文档 |
-| `tools/ci.py` | 构建、测试、ASan、压测的统一入口 |
+| `docs/testing.md`、`docs/ci/` | 测试策略（唯一事实来源）与 CI 文档 |
+| `tests/scripts/ci.py` | 构建、测试、ASan、压测的统一入口 |
 | `deploy/` | Dockerfile、systemd 服务文件 |
 
 
@@ -183,17 +183,17 @@ ctest --test-dir build --output-on-failure
 
 ```bash
 # 构建 + 单元/集成测试 + ASan/UBSan + 压测
-python3 tools/ci.py ci
+python3 tests/scripts/ci.py ci
 
 # 单独运行
-python3 tools/ci.py build
-python3 tools/ci.py test
-python3 tools/ci.py asan
-python3 tools/ci.py stress
+python3 tests/scripts/ci.py build
+python3 tests/scripts/ci.py test
+python3 tests/scripts/ci.py asan
+python3 tests/scripts/ci.py stress
 
 # 两版服务器的黑盒测试与压测
-bash tests/run_all.sh
-bash tests/run_stress.sh
+bash tests/scripts/run_all.sh
+bash tests/scripts/run_stress.sh
 ```
 
 测试覆盖：
@@ -224,6 +224,18 @@ wrk -t2 -c100 -d10s -H "Connection: close" http://127.0.0.1:8080/
 当前版本的压测与对照数据保存在本地 `notes/`（设计文档不入库）。
 
 
+
+## 持续集成
+
+CI 总入口在 `ci/run.py`（Windows 用 `ci/run.ps1` 转交 WSL2），阈值只在 `ci/policy.toml`，人读规范见 `docs/ci/CI_SPEC.md`。首次实测生成基线，之后只拦新增问题：
+
+```bash
+python3 ci/run.py --init          # 首次：写 ci/baseline.json
+python3 ci/run.py                 # 每次修改后：文档/代码静态 + 构建 + 单测
+python3 ci/run.py --profile full  # 集成测试 + ASan/UBSan + 压测
+```
+
+规则覆盖文档预算与重复段落、格式/复杂度/重复代码/未使用代码/依赖方向/头文件自包含、单元与集成测试、测试清单与矩阵、改动范围与 Diff 预算、受保护路径审批，以及 ASan/UBSan/TSan 任务存在性。
 
 ## 部署
 

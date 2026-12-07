@@ -11,7 +11,7 @@ void client() {
     client->do_request(
         {"GET", "http://142857.red"},
         [client](expected<int> ret,
-                 http_client::http_response const &response) {
+                 http_client::http_response const &) {
             ret.expect("http://142857.red"); // 连接或读取失败会抛出
             // fmt::println("{}", response.body);
 
@@ -20,7 +20,7 @@ void client() {
                 client->do_request(
                     {"GET", "http://142857.red"},
                     [client](expected<int> ret,
-                             http_client::http_response const &response) {
+                             http_client::http_response const &) {
                         ret.expect("http://142857.red");
                         // fmt::println("{}", response.body);
                     });
@@ -40,3 +40,4 @@ int main() {
     // }
     return 0;
 }
+

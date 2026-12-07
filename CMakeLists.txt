@@ -37,15 +37,15 @@ endforeach()
 # ---- 单元测试（快速、无网络，ctest 驱动） ----
 enable_testing()
 
-add_executable(codec_tests tests/unit/test_http_codec.cpp)
+add_executable(codec_tests tests/unit/http/test_http_codec.cpp)
 target_include_directories(codec_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME codec_tests COMMAND codec_tests)
 
-add_executable(timer_tests tests/unit/test_timer_wheel.cpp)
+add_executable(timer_tests tests/unit/core/test_timer_wheel.cpp)
 target_include_directories(timer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME timer_tests COMMAND timer_tests)
 
-add_executable(realtime_tests tests/unit/test_realtime.cpp)
+add_executable(realtime_tests tests/unit/realtime/test_realtime.cpp)
 target_include_directories(realtime_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME realtime_tests COMMAND realtime_tests)
 

@@ -3,3 +3,12 @@ __pycache__/
 *.pyc
 notes/
 .tmp-shot/
+# CI 运行状态（报告/重试/审批），不入库
+.ci/
+
+# docs 入库纪律：仅 testing 与 ci 文档入库；
+# SPEC、设计稿、演进方案等 md 只保留本地，不追踪、不推送（含新建文件）。
+/docs/**
+!/docs/testing.md
+!/docs/ci/
+!/docs/ci/**

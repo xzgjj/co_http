@@ -32,8 +32,10 @@ run_suite "http-protocol-co"    env CHAT_SERVER_BIN="$ROOT/build/chat_server_co"
 run_suite "http-delivery-co"    env CHAT_SERVER_BIN="$ROOT/build/chat_server_co" python3 -m tests.integration.http.test_http_delivery
 run_suite "chat-persistence-co" env CHAT_SERVER_BIN="$ROOT/build/chat_server_co" python3 -m tests.integration.chat.test_chat_persistence
 run_suite "realtime-co"         env CHAT_SERVER_BIN="$ROOT/build/chat_server_co" python3 -m tests.integration.realtime.test_sse_ws
+run_suite "ws-backpressure-co"  env CHAT_SERVER_BIN="$ROOT/build/chat_server_co" python3 -m tests.integration.realtime.test_ws_backpressure
 run_suite "frontend-co"         env CHAT_SERVER_BIN="$ROOT/build/chat_server_co" python3 -m tests.integration.frontend.test_frontend
 run_suite "tls-co"              env CHAT_SERVER_BIN="$ROOT/build/chat_server_co" python3 -m tests.integration.tls.test_tls
+run_suite "tls-complete-co"     env CHAT_SERVER_BIN="$ROOT/build/chat_server_co" python3 -m tests.integration.tls.test_wss
 run_suite "coroutine-selftest"  ./build/chat_server_co --selftest
 run_suite "runtime-multiprocess" python3 -m tests.integration.runtime.test_multiprocess
 

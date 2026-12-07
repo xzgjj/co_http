@@ -46,7 +46,7 @@ inline int g_signal_wake_fd = -1;
 struct fd_watcher {
     virtual void on_stray_events(uint32_t events) = 0;
 
-protected:
+  protected:
     ~fd_watcher() = default;
 };
 
@@ -55,8 +55,8 @@ struct io_context : timer_context {
     // 单线程模型：当前线程的事件循环实例。
     static inline thread_local io_context *g_instance = nullptr;
 
-    int m_epfd = -1;   // epoll 实例
-    int m_wake_fd = -1; // eventfd：信号 / 跨线程 post 唤醒
+    int m_epfd = -1;                                  // epoll 实例
+    int m_wake_fd = -1;                               // eventfd：信号 / 跨线程 post 唤醒
     std::unordered_map<int, callback<>> m_ops;        // fd -> 在途操作续体
     std::unordered_map<int, fd_watcher *> m_watchers; // fd -> 所有者
     std::deque<callback<>> m_posted;                  // 延迟执行队列（禁止在回调里同步重入）
@@ -228,7 +228,7 @@ struct io_context : timer_context {
         }
     }
 
-private:
+  private:
     void _on_event(int fd, uint32_t events) {
         auto it = m_ops.find(fd);
         if (it != m_ops.end()) {
@@ -356,9 +356,7 @@ struct address_resolver {
         }
 
         int create_socket() const {
-            return convert_error(socket(m_curr->ai_family, m_curr->ai_socktype,
-                                        m_curr->ai_protocol))
-                .expect("socket");
+            return convert_error(socket(m_curr->ai_family, m_curr->ai_socktype, m_curr->ai_protocol)).expect("socket");
         }
 
         [[nodiscard]] bool next_entry() {
@@ -372,8 +370,7 @@ struct address_resolver {
     address_info resolve(std::string const &name, std::string const &service) {
         int err = getaddrinfo(name.c_str(), service.c_str(), nullptr, &m_head);
         if (err != 0) {
-            throw std::system_error(std::error_code(err, gai_category()),
-                                    name + ":" + service);
+            throw std::system_error(std::error_code(err, gai_category()), name + ":" + service);
         }
         return {m_head};
     }
@@ -513,20 +510,71 @@ struct async_file : file_descriptor, fd_watcher {
                 return cb(-EBADF);
             }
             uint32_t events = (err == SSL_ERROR_WANT_READ) ? EPOLLIN : EPOLLOUT;
-            ctx->arm(m_fd, events,
-                     [this, cb = std::move(cb), stop]() mutable {
-                         return async_tls_handshake(std::move(cb), stop);
-                     },
-                     stop);
+            ctx->arm(
+                m_fd, events,
+                [this, cb = std::move(cb), stop]() mutable { return async_tls_handshake(std::move(cb), stop); }, stop);
             return;
         }
         stop.clear_stop_callback();
         return cb(-EIO);
     }
 
+    // 异步完成 TLS 关闭握手（close_notify）。返回 0 表示双向关闭完成，
+    // 负数表示错误/取消；超时由调用方的 stop_source 控制。
+    void async_tls_shutdown(callback<expected<int>> cb, stop_source stop = {}) {
+        if (!m_ssl) {
+            stop.clear_stop_callback();
+            return cb(0);
+        }
+        if (m_fd < 0) {
+            stop.clear_stop_callback();
+            return cb(-EBADF);
+        }
+        if (stop.stop_requested()) {
+            stop.clear_stop_callback();
+            return cb(-ECANCELED);
+        }
+        ERR_clear_error();
+        int ret = SSL_shutdown(m_ssl);
+        if (ret == 1) {
+            stop.clear_stop_callback();
+            return cb(0);
+        }
+        if (ret == 0) {
+            // 本端 close_notify 已发出，等对端 close_notify。
+            auto *ctx = io_context::try_get();
+            if (!ctx) {
+                stop.clear_stop_callback();
+                return cb(-EBADF);
+            }
+            ctx->arm(
+                m_fd, EPOLLIN,
+                [this, cb = std::move(cb), stop]() mutable { return async_tls_shutdown(std::move(cb), stop); }, stop);
+            return;
+        }
+        int err = SSL_get_error(m_ssl, ret);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            auto *ctx = io_context::try_get();
+            if (!ctx) {
+                stop.clear_stop_callback();
+                return cb(-EBADF);
+            }
+            uint32_t events = (err == SSL_ERROR_WANT_READ) ? EPOLLIN : EPOLLOUT;
+            ctx->arm(
+                m_fd, events,
+                [this, cb = std::move(cb), stop]() mutable { return async_tls_shutdown(std::move(cb), stop); }, stop);
+            return;
+        }
+        if (err == SSL_ERROR_ZERO_RETURN) {
+            stop.clear_stop_callback();
+            return cb(0);
+        }
+        stop.clear_stop_callback();
+        return cb(-EIO);
+    }
+
     // 异步读：先试读一次，EAGAIN 才注册 EPOLLIN。
-    void async_read(bytes_view buf, callback<expected<size_t>> cb,
-                    stop_source stop = {}) {
+    void async_read(bytes_view buf, callback<expected<size_t>> cb, stop_source stop = {}) {
         if (m_fd < 0) {
             stop.clear_stop_callback();
             return cb(-EBADF);
@@ -557,11 +605,10 @@ struct async_file : file_descriptor, fd_watcher {
                     return cb(-EBADF);
                 }
                 uint32_t events = (err == SSL_ERROR_WANT_READ) ? EPOLLIN : EPOLLOUT;
-                ctx->arm(m_fd, events,
-                         [this, buf, cb = std::move(cb), stop]() mutable {
-                             return async_read(buf, std::move(cb), stop);
-                         },
-                         stop);
+                ctx->arm(
+                    m_fd, events,
+                    [this, buf, cb = std::move(cb), stop]() mutable { return async_read(buf, std::move(cb), stop); },
+                    stop);
                 return;
             }
             stop.clear_stop_callback();
@@ -577,14 +624,16 @@ struct async_file : file_descriptor, fd_watcher {
             stop.clear_stop_callback();
             return cb(-EBADF);
         }
-        ctx->arm(m_fd, EPOLLIN, [this, buf, cb = std::move(cb), stop]() mutable {
-            return async_read(buf, std::move(cb), stop); // 事件到达后重试
-        }, stop);
+        ctx->arm(
+            m_fd, EPOLLIN,
+            [this, buf, cb = std::move(cb), stop]() mutable {
+                return async_read(buf, std::move(cb), stop); // 事件到达后重试
+            },
+            stop);
     }
 
     // 异步写：先试写一次，EAGAIN 才注册 EPOLLOUT。
-    void async_write(bytes_const_view buf, callback<expected<size_t>> cb,
-                     stop_source stop = {}) {
+    void async_write(bytes_const_view buf, callback<expected<size_t>> cb, stop_source stop = {}) {
         if (m_fd < 0) {
             stop.clear_stop_callback();
             return cb(-EBADF);
@@ -611,11 +660,10 @@ struct async_file : file_descriptor, fd_watcher {
                     return cb(-EBADF);
                 }
                 uint32_t events = (err == SSL_ERROR_WANT_READ) ? EPOLLIN : EPOLLOUT;
-                ctx->arm(m_fd, events,
-                         [this, buf, cb = std::move(cb), stop]() mutable {
-                             return async_write(buf, std::move(cb), stop);
-                         },
-                         stop);
+                ctx->arm(
+                    m_fd, events,
+                    [this, buf, cb = std::move(cb), stop]() mutable { return async_write(buf, std::move(cb), stop); },
+                    stop);
                 return;
             }
             stop.clear_stop_callback();
@@ -631,14 +679,13 @@ struct async_file : file_descriptor, fd_watcher {
             stop.clear_stop_callback();
             return cb(-EBADF);
         }
-        ctx->arm(m_fd, EPOLLOUT, [this, buf, cb = std::move(cb), stop]() mutable {
-            return async_write(buf, std::move(cb), stop);
-        }, stop);
+        ctx->arm(
+            m_fd, EPOLLOUT,
+            [this, buf, cb = std::move(cb), stop]() mutable { return async_write(buf, std::move(cb), stop); }, stop);
     }
 
     // 异步 accept：先试一次，EAGAIN 才注册 EPOLLIN。
-    void async_accept(address_resolver::address &addr,
-                      callback<expected<int>> cb, stop_source stop = {}) {
+    void async_accept(address_resolver::address &addr, callback<expected<int>> cb, stop_source stop = {}) {
         if (m_fd < 0) {
             stop.clear_stop_callback();
             return cb(-EBADF);
@@ -657,14 +704,14 @@ struct async_file : file_descriptor, fd_watcher {
             stop.clear_stop_callback();
             return cb(-EBADF);
         }
-        ctx->arm(m_fd, EPOLLIN, [this, &addr, cb = std::move(cb), stop]() mutable {
-            return async_accept(addr, std::move(cb), stop);
-        }, stop);
+        ctx->arm(
+            m_fd, EPOLLIN,
+            [this, &addr, cb = std::move(cb), stop]() mutable { return async_accept(addr, std::move(cb), stop); },
+            stop);
     }
 
     // 异步 sendfile：静态文件零拷贝（内核态直传，不经过用户缓冲）。
-    void async_sendfile(int in_fd, off_t offset, size_t count,
-                        callback<expected<size_t>> cb, stop_source stop = {}) {
+    void async_sendfile(int in_fd, off_t offset, size_t count, callback<expected<size_t>> cb, stop_source stop = {}) {
         if (m_ssl) { // TLS 下没有零拷贝路径
             stop.clear_stop_callback();
             return cb(-ENOTSUP);
@@ -692,16 +739,16 @@ struct async_file : file_descriptor, fd_watcher {
             stop.clear_stop_callback();
             return cb(-EBADF);
         }
-        ctx->arm(m_fd, EPOLLOUT,
-                 [this, in_fd, offset, count, cb = std::move(cb), stop]() mutable {
-                     return async_sendfile(in_fd, offset, count, std::move(cb), stop);
-                 },
-                 stop);
+        ctx->arm(
+            m_fd, EPOLLOUT,
+            [this, in_fd, offset, count, cb = std::move(cb), stop]() mutable {
+                return async_sendfile(in_fd, offset, count, std::move(cb), stop);
+            },
+            stop);
     }
 
     // 异步 writev：把"响应头 + 正文"一次写出（减少一次用户态拷贝/系统调用）。
-    void async_writev(bytes_const_view a, bytes_const_view b,
-                      callback<expected<size_t>> cb, stop_source stop = {}) {
+    void async_writev(bytes_const_view a, bytes_const_view b, callback<expected<size_t>> cb, stop_source stop = {}) {
         if (m_fd < 0) {
             stop.clear_stop_callback();
             return cb(-EBADF);
@@ -718,10 +765,7 @@ struct async_file : file_descriptor, fd_watcher {
             combined->append(b.data(), b.size());
             async_write(
                 bytes_const_view{combined->data(), combined->size()},
-                [combined, cb = std::move(cb)](expected<size_t> ret) mutable {
-                    cb(ret);
-                },
-                stop);
+                [combined, cb = std::move(cb)](expected<size_t> ret) mutable { cb(ret); }, stop);
             return;
         }
         struct iovec iov[2];
@@ -750,15 +794,12 @@ struct async_file : file_descriptor, fd_watcher {
             stop.clear_stop_callback();
             return cb(-EBADF);
         }
-        ctx->arm(m_fd, EPOLLOUT,
-                 [this, a, b, cb = std::move(cb), stop]() mutable {
-                     return async_writev(a, b, std::move(cb), stop);
-                 },
-                 stop);
+        ctx->arm(
+            m_fd, EPOLLOUT,
+            [this, a, b, cb = std::move(cb), stop]() mutable { return async_writev(a, b, std::move(cb), stop); }, stop);
     }
     // 异步 connect：EINPROGRESS 时等 EPOLLOUT，再用 SO_ERROR 取结果。
-    void async_connect(address_resolver::address_info const &addr,
-                       callback<expected<int>> cb, stop_source stop = {}) {
+    void async_connect(address_resolver::address_info const &addr, callback<expected<int>> cb, stop_source stop = {}) {
         if (m_fd < 0) {
             stop.clear_stop_callback();
             return cb(-EBADF);
@@ -778,19 +819,22 @@ struct async_file : file_descriptor, fd_watcher {
             stop.clear_stop_callback();
             return cb(-EBADF);
         }
-        ctx->arm(m_fd, EPOLLOUT, [this, cb = std::move(cb), stop]() mutable {
-            if (stop.stop_requested()) {
+        ctx->arm(
+            m_fd, EPOLLOUT,
+            [this, cb = std::move(cb), stop]() mutable {
+                if (stop.stop_requested()) {
+                    stop.clear_stop_callback();
+                    return cb(-ECANCELED);
+                }
+                int err = 0;
+                socklen_t len = sizeof(err);
+                if (getsockopt(m_fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
+                    err = errno;
+                }
                 stop.clear_stop_callback();
-                return cb(-ECANCELED);
-            }
-            int err = 0;
-            socklen_t len = sizeof(err);
-            if (getsockopt(m_fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
-                err = errno;
-            }
-            stop.clear_stop_callback();
-            return cb(err > 0 ? -err : 0);
-        }, stop);
+                return cb(err > 0 ? -err : 0);
+            },
+            stop);
     }
 
     // 创建监听 socket：地址复用、bind、listen，返回非阻塞的 async_file。
@@ -800,13 +844,12 @@ struct async_file : file_descriptor, fd_watcher {
         int on = 1;
         setsockopt(sock.m_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
         setsockopt(sock.m_fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
-        convert_error(bind(sock.m_fd, serve_addr.m_addr, serve_addr.m_addrlen))
-            .expect("bind");
+        convert_error(bind(sock.m_fd, serve_addr.m_addr, serve_addr.m_addrlen)).expect("bind");
         convert_error(listen(sock.m_fd, SOMAXCONN)).expect("listen");
         return sock;
     }
 
-private:
+  private:
     void _set_nonblocking() {
         int flags = convert_error(fcntl(m_fd, F_GETFL)).expect("F_GETFL");
         flags |= O_NONBLOCK;

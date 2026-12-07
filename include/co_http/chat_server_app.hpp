@@ -5,6 +5,7 @@
 #include "co_http/io_context.hpp"
 #include "co_http/http_server.hpp"
 #include "co_http/chat_business.hpp"
+#include "co_http/ws_hub.hpp"
 
 #include <chrono>
 #include <csignal>
@@ -50,9 +51,8 @@ inline void serve_static(http_server::http_request &request, std::string const &
     }
     auto inm = request.headers.find("if-none-match");
     auto ae = request.headers.find("accept-encoding");
-    auto response = build_static_response(
-        *asset, inm != request.headers.end() ? inm->second : "",
-        ae != request.headers.end() ? ae->second : "");
+    auto response = build_static_response(*asset, inm != request.headers.end() ? inm->second : "",
+                                          ae != request.headers.end() ? ae->second : "");
     bool compressed = false;
     for (auto const &[key, value] : response.headers) {
         if (key == "Content-Encoding") {
@@ -60,10 +60,8 @@ inline void serve_static(http_server::http_request &request, std::string const &
         }
         request.set_header(key, value);
     }
-    if (response.status == 200 && !compressed && !request.head && !request.m_tls &&
-        asset->fd >= 0) {
-        return request.write_file_response(200, asset->fd, asset->content.size(),
-                                           response.content_type);
+    if (response.status == 200 && !compressed && !request.head && !request.m_tls && asset->fd >= 0) {
+        return request.write_file_response(200, asset->fd, asset->content.size(), response.content_type);
     }
     request.write_response(response.status, response.body, response.content_type);
 }
@@ -71,13 +69,9 @@ inline void serve_static(http_server::http_request &request, std::string const &
 inline void register_routes(http_server &server) {
     auto &router = server.get_router();
 
-    router.route(http_method::GET, "/", [](http_server::http_request &request) {
-        serve_static(request, "/");
-    });
+    router.route(http_method::GET, "/", [](http_server::http_request &request) { serve_static(request, "/"); });
     router.route(http_method::GET, "/favicon.ico",
-                 [](http_server::http_request &request) {
-                     serve_static(request, "/favicon.ico");
-                 });
+                 [](http_server::http_request &request) { serve_static(request, "/favicon.ico"); });
     router.route(http_method::GET, "/healthz", [](http_server::http_request &request) {
         request.set_header("Cache-Control", "no-store");
         request.write_response(200, "ok");
@@ -89,57 +83,53 @@ inline void register_routes(http_server &server) {
 
     // 回调版的 SSE / WebSocket 状态机已冻结（见 legacy/callback_stream_state.hpp）。
     // 实时推送统一由协程版 chat_server_co 提供；这里显式返回 501，避免静默降级。
-    router.route(http_method::GET, "/events",
-                 [](http_server::http_request &request) {
-                     request.write_response(
-                         501,
-                         "501 Not Implemented: callback streaming is frozen; "
-                         "use chat_server_co\n");
-                 });
-    router.route(http_method::GET, "/ws", [](http_server::http_request &request) {
-        request.write_response(
-            501,
-            "501 Not Implemented: callback streaming is frozen; "
-            "use chat_server_co\n");
+    router.route(http_method::GET, "/events", [](http_server::http_request &request) {
+        request.write_response(501, "501 Not Implemented: callback streaming is frozen; "
+                                    "use chat_server_co\n");
     });
-    router.route(http_method::POST, "/send",
-                 [](http_server::http_request &request) {
-                     if (!chat::send_message(request.body)) {
-                         return request.write_response(400, "400 Bad Request");
-                     }
-                     request.write_response(200, "OK");
-                 });
-    router.route(http_method::POST, "/recv",
-                 [&server](http_server::http_request &request) {
-                     size_t since = 0;
-                     if (chat::parse_recv(request.body, since) ==
-                         chat::recv_result::invalid) {
-                         return request.write_response(400, "400 Bad Request");
-                     }
-                     if (chat::recv_immediate(since)) {
-                         return request.write_response(200, chat::recv_slice(since));
-                     }
-                     auto holder = request.m_holder;
-                     auto state = chat::subscribe_long_poll([holder, since] {
-                         auto conn = holder.lock();
-                         if (!conn || conn->is_closed()) {
-                             return;
-                         }
-                         conn->m_request.write_response(200, chat::recv_slice(since));
-                     });
-                     state->timer_stop = stop_source::make();
-                     int timeout_ms = server.get_config().poll_timeout_ms;
-                     io_context::get().set_timeout(
-                         std::chrono::milliseconds(timeout_ms),
-                         [state] {
-                             if (state->done) {
-                                 return;
-                             }
-                             state->done = true;
-                             io_context::get().post([state] { state->respond(); });
-                         },
-                         state->timer_stop);
-                 });
+    router.route(http_method::GET, "/ws", [](http_server::http_request &request) {
+        request.write_response(501, "501 Not Implemented: callback streaming is frozen; "
+                                    "use chat_server_co\n");
+    });
+    router.route(http_method::POST, "/send", [](http_server::http_request &request) {
+        auto result = chat::send_message(request.body);
+        if (result == chat::publish_result::invalid) {
+            return request.write_response(400, "400 Bad Request");
+        }
+        if (result == chat::publish_result::storage_error) {
+            return request.write_response(503, "503 Storage Unavailable");
+        }
+        request.write_response(200, "OK");
+    });
+    router.route(http_method::POST, "/recv", [&server](http_server::http_request &request) {
+        size_t since = 0;
+        if (chat::parse_recv(request.body, since) == chat::recv_result::invalid) {
+            return request.write_response(400, "400 Bad Request");
+        }
+        if (chat::recv_immediate(since)) {
+            return request.write_response(200, chat::recv_slice(since));
+        }
+        auto holder = request.m_holder;
+        auto state = chat::subscribe_long_poll([holder, since] {
+            auto conn = holder.lock();
+            if (!conn || conn->is_closed()) {
+                return;
+            }
+            conn->m_request.write_response(200, chat::recv_slice(since));
+        });
+        state->timer_stop = stop_source::make();
+        int timeout_ms = server.get_config().poll_timeout_ms;
+        io_context::get().set_timeout(
+            std::chrono::milliseconds(timeout_ms),
+            [state] {
+                if (state->done) {
+                    return;
+                }
+                state->done = true;
+                io_context::get().post([state] { state->respond(); });
+            },
+            state->timer_stop);
+    });
 }
 
 // 信号处理：只置标志 + 写 eventfd（async-signal-safe）。
@@ -162,34 +152,38 @@ inline void install_signal_handlers() {
 }
 
 // 加载静态资源、初始化业务状态（含可选 SQLite），注册路由并进入事件循环。
-inline int run() {
+// require_storage=true 时用于多进程：CHAT_DB 缺失或打不开直接失败。
+inline int run(bool require_storage = false) {
     io_context ctx;
     metrics().started_ms = now_ms();
-
-    char const *tls_cert = std::getenv("TLS_CERT");
-    char const *tls_key = std::getenv("TLS_KEY");
-    if (tls_cert && *tls_cert && tls_key && *tls_key) {
-        if (!tls().init(tls_cert, tls_key)) {
-            throw std::runtime_error("TLS init failed");
-        }
-        std::fprintf(stderr, "[chat] TLS enabled\n");
-    }
 
     char const *static_root = std::getenv("STATIC_ROOT");
     if (!static_root || !*static_root) {
         static_root = "../static";
     }
     if (chdir(static_root) != 0) {
-        std::fprintf(stderr, "[chat] chdir '%s' failed: %s\n", static_root,
-                     strerror(errno));
+        std::fprintf(stderr, "[chat] chdir '%s' failed: %s\n", static_root, strerror(errno));
     }
     chat::load_static_file("index.html", "/", "text/html;charset=utf-8");
     chat::load_static_file("favicon.ico", "/favicon.ico", "image/x-icon");
-    chat::get_hub().append({"系统", "你好，欢迎来到聊天室"});
+
     char const *db = std::getenv("CHAT_DB");
     if (db && *db) {
-        chat::init_storage(db);
-        chat::load_storage_into_hub(chat::get_hub());
+        int busy = env_int("SQLITE_BUSY_TIMEOUT_MS", 5000);
+        int sync = env_int("SYNC_INTERVAL_MS", 0);
+        if (!chat::init_storage(db, busy, sync)) {
+            if (require_storage) {
+                throw std::runtime_error("CHAT_DB cannot be opened");
+            }
+            std::fprintf(stderr, "[chat] storage disabled (open failed); memory only\n");
+        } else {
+            chat::load_storage_into_hub(chat::get_hub());
+        }
+    } else if (require_storage) {
+        throw std::runtime_error("CHAT_DB is required");
+    }
+    if (chat::get_hub().next_index() == 0) {
+        chat::get_hub().append({"系统", "你好，欢迎来到聊天室"});
     }
 
     auto srv = http_server::make();
@@ -203,17 +197,36 @@ inline int run() {
     conf.poll_timeout_ms = env_int("POLL_TIMEOUT_MS", conf.poll_timeout_ms);
     conf.sse_heartbeat_ms = env_int("SSE_HEARTBEAT_MS", conf.sse_heartbeat_ms);
 
+    std::string tls_err;
+    if (!tls().init_from_env(tls_err)) {
+        throw std::runtime_error("TLS init failed: " + tls_err);
+    }
+    if (tls().enabled()) {
+        tls().inherit_write_timeout(conf.write_timeout_ms);
+        std::fprintf(stderr, "[chat] TLS enabled\n");
+    }
+
+    std::string ws_err;
+    if (!configure_ws_from_env(conf.max_body, ws_err)) {
+        throw std::runtime_error("WS config: " + ws_err);
+    }
+    chat::get_hub().on_message = [](chat::Message const &msg) { ws_clients().broadcast(reflect::json_encode(msg)); };
+
     register_routes(*srv);
+
+    stop_source sync_stop = stop_source::make();
+    chat::start_storage_sync(sync_stop);
 
     char const *port = std::getenv("PORT");
     if (!port || !*port) {
         port = "8080";
     }
-    std::fprintf(stderr, "[chat] listening on 0.0.0.0:%s (static=%s, pid=%d)\n",
-                 port, static_root, static_cast<int>(getpid()));
+    std::fprintf(stderr, "[chat] listening on 0.0.0.0:%s (static=%s, pid=%d)\n", port, static_root,
+                 static_cast<int>(getpid()));
     srv->do_start("0.0.0.0", port);
 
     ctx.join();
+    sync_stop.request_stop();
     return 0;
 }
 

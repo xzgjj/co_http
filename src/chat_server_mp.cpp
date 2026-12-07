@@ -1,18 +1,22 @@
-// 多进程实验（P4）：N 个子进程各自 bind（SO_REUSEPORT）并服务同一端口。
+// 多进程部署（SPEC-C）：父进程按 --workers 拉起多个 chat_server_co 子进程。
 //
-// 定位：架构对比实验（设计文档 P4-7），不是默认部署形态。
-//   - 子进程共用 chat_server_app 的路由/业务（统一设计）；
-//   - 各进程内存中的聊天状态互相独立（演示 SO_REUSEPORT 分流与进程级并行）；
-//   - 父进程只负责拉起与转发 SIGTERM/SIGINT，退出时不留下孤儿进程。
-#include "co_http/chat_server_app.hpp"
+// 共享状态由 SQLite 承担：每个 worker 独立监听（SO_REUSEPORT），启动时从
+// 数据库恢复最近 1000 条，之后按 SYNC_INTERVAL_MS 增量补齐；所有 worker
+// 复用协程版同一套 SSE/WS/长轮询实现，不再保留“状态互相独立”的实验分支。
+#include "co_http/io_context.hpp"
+
+#include "server_cli.hpp"
 
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 static pid_t g_children[64];
 static int g_child_count = 0;
@@ -44,20 +48,68 @@ static int parse_workers(int argc, char **argv) {
     return workers;
 }
 
+static bool env_positive_int(char const *name) {
+    char const *v = std::getenv(name);
+    if (!v || !*v) {
+        return false;
+    }
+    try {
+        return std::stoi(v) > 0;
+    } catch (std::exception const &) {
+        return false;
+    }
+}
+
+// SPEC-C：多进程必须显式配置数据库、同步周期和 busy timeout。
+static bool validate_env() {
+    char const *db = std::getenv("CHAT_DB");
+    if (!db || !*db) {
+        std::fprintf(stderr, "[chat-mp] CHAT_DB is required\n");
+        return false;
+    }
+    if (!env_positive_int("SYNC_INTERVAL_MS")) {
+        std::fprintf(stderr, "[chat-mp] SYNC_INTERVAL_MS must be a positive integer\n");
+        return false;
+    }
+    if (!env_positive_int("SQLITE_BUSY_TIMEOUT_MS")) {
+        std::fprintf(stderr, "[chat-mp] SQLITE_BUSY_TIMEOUT_MS must be a positive integer\n");
+        return false;
+    }
+    return true;
+}
+
+static std::string co_binary_path() {
+    char path[4096];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (n <= 0) {
+        return "chat_server_co";
+    }
+    path[n] = '\0';
+    char *slash = std::strrchr(path, '/');
+    if (!slash) {
+        return "chat_server_co";
+    }
+    *slash = '\0';
+    return std::string(path) + "/chat_server_co";
+}
+
 int main(int argc, char **argv) {
-    if (argc > 1 && std::strcmp(argv[1], "--version") == 0) {
-        std::printf("co_http %s (multiprocess)\n", CO_HTTP_VERSION);
+    if (server_cli::handle_version(argc, argv, "multiprocess", CO_HTTP_VERSION)) {
         return 0;
     }
-    if (argc > 1 && std::strcmp(argv[1], "--help") == 0) {
-        std::printf("usage: %s [--workers N] [--version] [--help]\n"
-                    "  多进程实验：N 个子进程用 SO_REUSEPORT 共享端口（默认 2）\n",
-                    argv[0]);
+    if (server_cli::handle_help(argc, argv,
+                                "usage: chat_server_mp [--workers N] [--version] [--help]\n"
+                                "  env: CHAT_DB, SYNC_INTERVAL_MS, SQLITE_BUSY_TIMEOUT_MS (required)\n"
+                                "  多进程：N 个 chat_server_co 用 SO_REUSEPORT 共享端口（默认 2）\n")) {
         return 0;
+    }
+    if (!validate_env()) {
+        return 2;
     }
 
     signal(SIGPIPE, SIG_IGN);
     int workers = parse_workers(argc, argv);
+    std::string child_bin = co_binary_path();
 
     struct sigaction sa{};
     sa.sa_handler = on_parent_signal;
@@ -69,15 +121,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < workers; ++i) {
         pid_t pid = fork();
         if (pid == 0) {
-            // 子进程：换成普通的"置 g_quit"处理器，跑共享应用。
-            chat_app::install_signal_handlers();
-            int rc = 1;
-            try {
-                rc = chat_app::run();
-            } catch (std::exception const &e) {
-                std::fprintf(stderr, "[chat-mp] child fatal: %s\n", e.what());
-            }
-            _exit(rc);
+            setenv("CHAT_DB_REQUIRED", "1", 1);
+            execl(child_bin.c_str(), child_bin.c_str(), static_cast<char *>(nullptr));
+            std::fprintf(stderr, "[chat-mp] exec '%s' failed: %s\n", child_bin.c_str(), std::strerror(errno));
+            _exit(127);
         }
         if (pid < 0) {
             std::perror("fork");
@@ -89,8 +136,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "[chat-mp] no worker started\n");
         return 1;
     }
-    std::fprintf(stderr, "[chat-mp] started %d workers (SO_REUSEPORT)\n",
-                 g_child_count);
+    std::fprintf(stderr, "[chat-mp] started %d workers (SO_REUSEPORT)\n", g_child_count);
 
     int alive = g_child_count;
     while (alive > 0) {

@@ -6,12 +6,15 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <deque>
 #include <fcntl.h>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sqlite3.h>
 #include <string>
 #include <string_view>
@@ -44,24 +47,42 @@ struct waiter {
     bool done = false;
 };
 
-// 可选持久化（SQLite）：消息写入/读取的具体实现放在 hub 之后。
+// 持久化接口（SQLite）：实现放在 hub 之后。
 inline bool storage_enabled();
-inline void persist_message(Message const &msg);
-inline void init_storage(std::string const &path);
+inline std::optional<uint64_t> persist_message(Message const &msg);
+inline bool init_storage(std::string const &path, int busy_timeout_ms = 5000, int sync_interval_ms = 0);
 inline void load_storage_into_hub(class hub &h);
 
+// 发布结果：供 HTTP/WS 映射状态码（存储失败不能只写内存）。
+enum class publish_result : uint8_t { ok, invalid, storage_error };
+
+// hub 的环形缓冲条目：id 是 SQLite 主键（纯内存模式为 0）。
+// WS/长轮询/SSE 都只消费 hub_entry，因此多进程下无需额外补丁。
+struct hub_entry {
+    uint64_t id = 0;
+    Message msg;
+};
+
 struct hub {
-    std::deque<Message> messages;
-    size_t base = 0; // messages[0] 的绝对序号
+    std::deque<hub_entry> messages;
+    size_t base = 0; // messages[0] 的本地绝对序号（无持久化时使用）
     size_t capacity = 1000;
+    uint64_t last_seen_id = 0; // 已进入本地 hub 的最大 SQLite id
     std::vector<std::weak_ptr<waiter>> waiters;
+    // 唯一发布出口的回调：应用层把它桥接到 ws_hub::broadcast。
+    std::function<void(Message const &)> on_message;
 
     [[nodiscard]] size_t next_index() const {
         return base + messages.size();
     }
 
     void append(Message msg) {
-        messages.push_back(std::move(msg));
+        append(hub_entry{0, std::move(msg)});
+    }
+
+    void append(hub_entry entry) {
+        last_seen_id = std::max(last_seen_id, entry.id);
+        messages.push_back(std::move(entry));
         while (messages.size() > capacity) {
             messages.pop_front();
             ++base;
@@ -74,7 +95,7 @@ struct hub {
         }
         std::vector<Message> out;
         for (size_t i = since; i < next_index(); ++i) {
-            out.push_back(messages[i - base]);
+            out.push_back(messages[i - base].msg);
         }
         return reflect::json_encode(out);
     }
@@ -87,10 +108,7 @@ struct hub {
         return state;
     }
 
-    // 发布一条消息并唤醒所有等待者（延迟到事件循环执行，避免重入）。
-    void publish(Message msg) {
-        persist_message(msg); // 可选 SQLite 持久化（无库时是空操作）
-        append(std::move(msg));
+    void notify_waiters() {
         auto old = std::move(waiters);
         waiters.clear();
         for (auto &weak : old) {
@@ -103,6 +121,34 @@ struct hub {
             io_context::get().post([state] { state->respond(); });
         }
     }
+
+    // 从 SQLite 按 id > after 补齐；每批最多 capacity 条，下一次从新
+    // last_seen_id 继续。返回本次进入内存的条数。
+    size_t sync_from_db(uint64_t after);
+
+    // 唯一发布出口。存储模式：先 INSERT，再按 id 补齐（包含自己这条）；
+    // INSERT 失败返回 storage_error，调用方必须拒绝，而不是只写内存。
+    publish_result publish(Message msg) {
+        if (storage_enabled()) {
+            auto id = persist_message(msg);
+            if (!id) {
+                return publish_result::storage_error;
+            }
+            size_t guard = 0;
+            while (last_seen_id < *id && guard++ < 64) {
+                if (sync_from_db(last_seen_id) == 0) {
+                    break;
+                }
+            }
+            return publish_result::ok;
+        }
+        append(hub_entry{0, std::move(msg)});
+        if (on_message) {
+            on_message(messages.back().msg);
+        }
+        notify_waiters();
+        return publish_result::ok;
+    }
 };
 
 inline hub &get_hub() {
@@ -111,8 +157,10 @@ inline hub &get_hub() {
 }
 
 // ---------------- 可选持久化（SQLite）实现 ----------------
-// 设置 CHAT_DB=<path> 时启用：启动加载最近 1000 条，/send 的消息写入。
-// 未设置时保持纯内存行为（与旧版本一致）。
+// 设置 CHAT_DB=<path> 时启用：所有 worker 共享同一 SQLite，WAL + busy_timeout。
+// SQL 写失败作为 storage_error 上抛成 503，不降级为“只写内存”。
+
+inline int g_sync_interval_ms = 0;
 
 struct store {
     sqlite3 *db = nullptr;
@@ -121,10 +169,9 @@ struct store {
         return db != nullptr;
     }
 
-    bool open(std::string const &path) {
-        if (sqlite3_open_v2(path.c_str(), &db,
-                            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) !=
-            SQLITE_OK) {
+    bool open(std::string const &path, int busy_timeout_ms) {
+        if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                            nullptr) != SQLITE_OK) {
             std::fprintf(stderr, "[chat] sqlite open failed: %s\n", sqlite3_errmsg(db));
             if (db) {
                 sqlite3_close(db);
@@ -132,16 +179,39 @@ struct store {
             }
             return false;
         }
+        if (busy_timeout_ms > 0) {
+            sqlite3_busy_timeout(db, busy_timeout_ms);
+        }
         char *err = nullptr;
-        const char *sql =
-            "PRAGMA journal_mode=WAL;"
-            "CREATE TABLE IF NOT EXISTS messages ("
-            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "  user TEXT NOT NULL,"
-            "  content TEXT NOT NULL,"
-            "  ts INTEGER NOT NULL"
-            ");";
-        if (sqlite3_exec(db, sql, nullptr, nullptr, &err) != SQLITE_OK) {
+        // 多 worker 同时首次创建库时，WAL 切换可能短暂 SQLITE_BUSY；
+        // busy_timeout 对 PRAGMA 不总是生效，这里做有上限重试。
+        int rc = SQLITE_BUSY;
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            err = nullptr;
+            rc = sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nullptr, nullptr, &err);
+            if (rc == SQLITE_OK) {
+                break;
+            }
+            if (err) {
+                sqlite3_free(err);
+                err = nullptr;
+            }
+            if (rc != SQLITE_BUSY && rc != SQLITE_LOCKED) {
+                break;
+            }
+            usleep(20000);
+        }
+        const char *sql = "PRAGMA synchronous=NORMAL;"
+                          "CREATE TABLE IF NOT EXISTS messages ("
+                          "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                          "  user TEXT NOT NULL,"
+                          "  content TEXT NOT NULL,"
+                          "  ts INTEGER NOT NULL"
+                          ");";
+        if (rc == SQLITE_OK) {
+            rc = sqlite3_exec(db, sql, nullptr, nullptr, &err);
+        }
+        if (rc != SQLITE_OK) {
             std::fprintf(stderr, "[chat] sqlite init failed: %s\n", err ? err : "?");
             sqlite3_free(err);
             sqlite3_close(db);
@@ -151,35 +221,70 @@ struct store {
         return true;
     }
 
-    void append(Message const &msg) {
+    // 返回新行 id；失败返回 nullopt（由调用方映射 503）。
+    std::optional<uint64_t> append(Message const &msg) {
         if (!db) {
-            return;
+            return std::nullopt;
         }
         sqlite3_stmt *stmt = nullptr;
-        if (sqlite3_prepare_v2(db,
-                               "INSERT INTO messages(user, content, ts) VALUES(?,?,?);",
-                               -1, &stmt, nullptr) != SQLITE_OK) {
+        if (sqlite3_prepare_v2(db, "INSERT INTO messages(user, content, ts) VALUES(?,?,?);", -1, &stmt, nullptr) !=
+            SQLITE_OK) {
             std::fprintf(stderr, "[chat] sqlite prepare failed: %s\n", sqlite3_errmsg(db));
-            return;
+            return std::nullopt;
         }
         sqlite3_bind_text(stmt, 1, msg.user.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, msg.content.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(std::time(nullptr)));
-        if (sqlite3_step(stmt) != SQLITE_DONE) {
-            std::fprintf(stderr, "[chat] sqlite insert failed: %s\n", sqlite3_errmsg(db));
+        int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE) {
+            std::fprintf(stderr, "[chat] sqlite insert failed (%d): %s\n", rc, sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            return std::nullopt;
         }
         sqlite3_finalize(stmt);
+        return static_cast<uint64_t>(sqlite3_last_insert_rowid(db));
     }
 
-    std::vector<Message> load_recent(size_t limit) {
-        std::vector<Message> out;
+    std::vector<hub_entry> load_after(uint64_t after, size_t limit) {
+        std::vector<hub_entry> out;
         if (!db) {
             return out;
         }
         sqlite3_stmt *stmt = nullptr;
-        if (sqlite3_prepare_v2(
-                db, "SELECT user, content FROM messages ORDER BY id DESC LIMIT ?;", -1,
-                &stmt, nullptr) != SQLITE_OK) {
+        if (sqlite3_prepare_v2(db,
+                               "SELECT id, user, content FROM messages "
+                               "WHERE id > ? ORDER BY id LIMIT ?;",
+                               -1, &stmt, nullptr) != SQLITE_OK) {
+            std::fprintf(stderr, "[chat] sqlite load failed: %s\n", sqlite3_errmsg(db));
+            return out;
+        }
+        sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(after));
+        sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(limit));
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            auto text = [](sqlite3_stmt *s, int col) {
+                auto *p = reinterpret_cast<char const *>(sqlite3_column_text(s, col));
+                return std::string(p ? p : "");
+            };
+            hub_entry entry;
+            entry.id = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+            entry.msg.user = text(stmt, 1);
+            entry.msg.content = text(stmt, 2);
+            out.push_back(std::move(entry));
+        }
+        sqlite3_finalize(stmt);
+        return out;
+    }
+
+    std::vector<hub_entry> load_recent(size_t limit) {
+        std::vector<hub_entry> out;
+        if (!db) {
+            return out;
+        }
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(db,
+                               "SELECT id, user, content FROM messages "
+                               "ORDER BY id DESC LIMIT ?;",
+                               -1, &stmt, nullptr) != SQLITE_OK) {
             std::fprintf(stderr, "[chat] sqlite load failed: %s\n", sqlite3_errmsg(db));
             return out;
         }
@@ -189,7 +294,11 @@ struct store {
                 auto *p = reinterpret_cast<char const *>(sqlite3_column_text(s, col));
                 return std::string(p ? p : "");
             };
-            out.push_back({text(stmt, 0), text(stmt, 1)});
+            hub_entry entry;
+            entry.id = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+            entry.msg.user = text(stmt, 1);
+            entry.msg.content = text(stmt, 2);
+            out.push_back(std::move(entry));
         }
         sqlite3_finalize(stmt);
         std::reverse(out.begin(), out.end());
@@ -213,25 +322,70 @@ inline bool storage_enabled() {
     return get_store().is_open();
 }
 
-inline void persist_message(Message const &msg) {
-    if (storage_enabled()) {
-        get_store().append(msg);
+inline std::optional<uint64_t> persist_message(Message const &msg) {
+    if (!storage_enabled()) {
+        return std::nullopt;
     }
+    return get_store().append(msg);
 }
 
-inline void init_storage(std::string const &path) {
-    if (!path.empty()) {
-        get_store().open(path);
+inline bool init_storage(std::string const &path, int busy_timeout_ms, int sync_interval_ms) {
+    g_sync_interval_ms = std::max(0, sync_interval_ms);
+    if (path.empty()) {
+        return false;
     }
+    return get_store().open(path, busy_timeout_ms);
 }
 
 inline void load_storage_into_hub(hub &h) {
     if (!storage_enabled()) {
         return;
     }
-    for (auto &msg : get_store().load_recent(1000)) {
-        h.append(std::move(msg));
+    // 按 id 升序加载最近 1000 条；超出容量时 hub 自己保留尾部。
+    for (auto &entry : get_store().load_recent(1000)) {
+        h.append(std::move(entry));
     }
+}
+
+inline size_t hub::sync_from_db(uint64_t after) {
+    if (!storage_enabled()) {
+        return 0;
+    }
+    auto rows = get_store().load_after(after, capacity);
+    size_t count = 0;
+    for (auto &entry : rows) {
+        if (entry.id <= last_seen_id) {
+            continue;
+        }
+        Message msg = entry.msg;
+        append(std::move(entry));
+        if (on_message) {
+            on_message(msg);
+        }
+        ++count;
+    }
+    if (count > 0) {
+        notify_waiters();
+    }
+    return count;
+}
+
+// 启动周期补齐：每个事件循环一个；stop 由调用方在退出时触发。
+inline void start_storage_sync(stop_source &stop) {
+    if (!storage_enabled() || g_sync_interval_ms <= 0) {
+        return;
+    }
+    // 用函数静态对象保存可重排的回调，避免 shared_ptr 自引用造成永久泄漏。
+    static std::function<void()> tick;
+    tick = [&stop] {
+        try {
+            get_hub().sync_from_db(get_hub().last_seen_id);
+        } catch (std::exception const &e) {
+            std::fprintf(stderr, "[chat] storage sync failed: %s\n", e.what());
+        }
+        io_context::get().set_timeout(std::chrono::milliseconds(g_sync_interval_ms), tick, stop);
+    };
+    io_context::get().set_timeout(std::chrono::milliseconds(g_sync_interval_ms), tick, stop);
 }
 
 // ---------------- 静态文件 ----------------
@@ -244,13 +398,11 @@ inline std::map<std::string, static_file> &static_files() {
     return files;
 }
 
-inline void load_static_file(std::string const &path, std::string const &url,
-                             std::string const &content_type) {
+inline void load_static_file(std::string const &path, std::string const &url, std::string const &content_type) {
     try {
         std::string content = file_get_content(path);
         int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        static_files()[url] = {content, content_type, make_etag(content),
-                               http_date_from_time(std::time(nullptr)), fd};
+        static_files()[url] = {content, content_type, make_etag(content), http_date_from_time(std::time(nullptr)), fd};
     } catch (std::exception const &e) {
         std::fprintf(stderr, "[chat] load '%s' failed: %s\n", path.c_str(), e.what());
     }
@@ -266,18 +418,16 @@ inline static_file const *find_static(std::string_view url) {
 
 // ---------------- /send、/recv 的纯逻辑 ----------------
 
-inline bool send_message(std::string_view json_body) {
+inline publish_result send_message(std::string_view json_body) {
     Message msg;
     std::error_code ec;
     if (!reflect::json_decode(json_body, msg, ec)) {
-        return false;
+        return publish_result::invalid;
     }
-    if (msg.user.empty() || msg.user.size() > 64 || msg.content.empty() ||
-        msg.content.size() > 4096) {
-        return false;
+    if (msg.user.empty() || msg.user.size() > 64 || msg.content.empty() || msg.content.size() > 4096) {
+        return publish_result::invalid;
     }
-    get_hub().publish(std::move(msg));
-    return true;
+    return get_hub().publish(std::move(msg));
 }
 
 enum class recv_result { ok, invalid };
@@ -306,8 +456,7 @@ inline bool recv_immediate(size_t since) {
 }
 
 // 解析 query 里的游标参数（如 "first=12" / "since=3"），非法或缺失返回 0。
-inline size_t parse_cursor_query(std::string_view query,
-                                 std::string_view name = "first") {
+inline size_t parse_cursor_query(std::string_view query, std::string_view name = "first") {
     size_t pos = 0;
     while (pos < query.size()) {
         size_t end = query.find('&', pos);

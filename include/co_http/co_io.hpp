@@ -38,6 +38,33 @@ struct tls_handshake {
     }
 };
 
+// co_await coio::tls_shutdown{conn}
+struct tls_shutdown {
+    async_file &file;
+    stop_source stop;
+    expected<int> result{0};
+
+    bool await_ready() const noexcept {
+        return !file.tls_enabled();
+    }
+    void await_suspend(std::coroutine_handle<> handle) {
+        auto *self = this;
+        file.async_tls_shutdown(
+            [self, handle](expected<int> ret) {
+                self->result = ret;
+                io_context::get().post([handle] {
+                    if (!handle.done()) {
+                        handle.resume();
+                    }
+                });
+            },
+            stop);
+    }
+    expected<int> await_resume() noexcept {
+        return result;
+    }
+};
+
 // co_await coio::read{conn, buffer}
 struct read {
     async_file &file;

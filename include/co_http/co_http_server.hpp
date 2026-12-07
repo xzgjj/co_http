@@ -126,38 +126,34 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
     }
 
     void do_accept() {
-        m_listening.async_accept(
-            m_addr, [self = shared_from_this()](expected<int> ret) {
-                if (ret.error()) {
-                    int err = ret.error();
-                    if (err == -EAGAIN || err == -EINTR) {
-                        return self->do_accept();
-                    }
-                    if (err == -EMFILE || err == -ENFILE) {
-                        std::fprintf(stderr, "[co-http] accept: %s, retry in 100ms\n",
-                                     strerror(-err));
-                        self->m_accept_backoff = stop_source::make();
-                        io_context::get().set_timeout(
-                            100ms, [self] { self->do_accept(); },
-                            self->m_accept_backoff);
-                        return;
-                    }
-                    std::fprintf(stderr, "[co-http] accept error: %s\n", strerror(-err));
+        m_listening.async_accept(m_addr, [self = shared_from_this()](expected<int> ret) {
+            if (ret.error()) {
+                int err = ret.error();
+                if (err == -EAGAIN || err == -EINTR) {
                     return self->do_accept();
                 }
-
-                int connfd = ret.value();
-                if (*self->m_active >= self->m_conf.max_conn) {
-                    close(connfd);
-                    return self->do_accept();
+                if (err == -EMFILE || err == -ENFILE) {
+                    std::fprintf(stderr, "[co-http] accept: %s, retry in 100ms\n", strerror(-err));
+                    self->m_accept_backoff = stop_source::make();
+                    io_context::get().set_timeout(100ms, [self] { self->do_accept(); }, self->m_accept_backoff);
+                    return;
                 }
-                int on = 1;
-                setsockopt(connfd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-                ++metrics().active_connections;
-                ++metrics().connections_total;
-                co_spawn(run_connection(self, connfd));
+                std::fprintf(stderr, "[co-http] accept error: %s\n", strerror(-err));
                 return self->do_accept();
-            });
+            }
+
+            int connfd = ret.value();
+            if (*self->m_active >= self->m_conf.max_conn) {
+                close(connfd);
+                return self->do_accept();
+            }
+            int on = 1;
+            setsockopt(connfd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+            ++metrics().active_connections;
+            ++metrics().connections_total;
+            co_spawn(run_connection(self, connfd));
+            return self->do_accept();
+        });
     }
 
     // 持有 server 的 shared_ptr，防止连接协程运行期间 server 被销毁。
@@ -226,18 +222,15 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
                 }
                 co_await write_response(conn, response);
 
-                auto elapsed_ms =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - request_start)
-                        .count();
+                auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - request_start)
+                                      .count();
                 auto &m = metrics();
                 ++m.requests;
                 m.bytes_sent.fetch_add(response.body.size());
                 std::fprintf(stderr, "[access] %s %s %d %zuB %lldms\n",
-                             std::string(http_method_name(request.method)).c_str(),
-                             request.path.c_str(), response.status,
-                             response.body.size(),
-                             static_cast<long long>(elapsed_ms));
+                             std::string(http_method_name(request.method)).c_str(), request.path.c_str(),
+                             response.status, response.body.size(), static_cast<long long>(elapsed_ms));
 
                 if (!request.keep_alive) {
                     break;
@@ -252,12 +245,29 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
         }
         if (error_status != 0) {
             co_await send_error(conn, error_status, head);
+        } else {
+            co_await shutdown_tls(conn);
+        }
+    }
+
+    // 正常关闭路径：先发 close_notify 等对端回应，超时则直接关闭。
+    Task<void> shutdown_tls(async_file &conn) {
+        if (!conn.tls_enabled()) {
+            co_return;
+        }
+        stop_source stop = stop_source::make();
+        stop_source timer = stop_source::make();
+        io_context::get().set_timeout(
+            std::chrono::milliseconds(tls().shutdown_timeout_ms()), [stop] { stop.request_stop(); }, timer);
+        auto ret = co_await coio::tls_shutdown{conn, stop};
+        timer.request_stop();
+        if (ret.error()) {
+            conn.close_now();
         }
     }
 
     // 读一个完整请求；可能从 pending（流水线剩余）继续，也可能继续 socket 读。
-    Task<bool> read_request(async_file &conn, std::string &pending,
-                            http_request_parser<> &parser, co_request &request,
+    Task<bool> read_request(async_file &conn, std::string &pending, http_request_parser<> &parser, co_request &request,
                             stop_source read_stop) {
         parser.reset_state();
         for (;;) {
@@ -290,8 +300,7 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
             if (parser.url().size() > m_conf.max_url) {
                 throw protocol_error{414};
             }
-            if (parser.bad_header_line() || parser.duplicate_content_length() ||
-                !parser.cl_valid()) {
+            if (parser.bad_header_line() || parser.duplicate_content_length() || !parser.cl_valid()) {
                 throw protocol_error{400};
             }
             if (parser.chunked()) {
@@ -309,14 +318,12 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
             if (version == "HTTP/1.1" && headers.find("host") == headers.end()) {
                 throw protocol_error{400};
             }
-            bool expects_body = method == http_method::POST ||
-                                method == http_method::PUT ||
-                                method == http_method::PATCH;
+            bool expects_body =
+                method == http_method::POST || method == http_method::PUT || method == http_method::PATCH;
             if (expects_body && !parser.cl_present()) {
                 throw protocol_error{411};
             }
-            if (parser.content_length() > m_conf.max_body ||
-                parser.body().size() > m_conf.max_body) {
+            if (parser.content_length() > m_conf.max_body || parser.body().size() > m_conf.max_body) {
                 throw protocol_error{413};
             }
             if (!parser.request_finished()) {
@@ -337,8 +344,7 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
         }
     }
 
-    static bool header_has_token(string_map const &headers, char const *name,
-                                 char const *token) {
+    static bool header_has_token(string_map const &headers, char const *name, char const *token) {
         auto it = headers.find(name);
         if (it == headers.end()) {
             return false;
@@ -413,8 +419,7 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
         for (auto const &[key, value] : response.headers) {
             writer.write_header(key, value);
         }
-        size_t content_length =
-            response.sendfile_fd >= 0 ? response.sendfile_size : response.body.size();
+        size_t content_length = response.sendfile_fd >= 0 ? response.sendfile_size : response.body.size();
         writer.write_header("Content-length", std::to_string(content_length));
         writer.end_header();
 
@@ -426,9 +431,7 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
         }
         if (!response.head && !response.body.empty()) {
             ++metrics().writev_calls;
-            co_await writev_all(conn, writer.buffer(),
-                                bytes_const_view{response.body.data(),
-                                                 response.body.size()});
+            co_await writev_all(conn, writer.buffer(), bytes_const_view{response.body.data(), response.body.size()});
             co_return;
         }
         co_await write_all(conn, writer.buffer());
@@ -448,8 +451,7 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
         }
     }
 
-    Task<void> writev_all(async_file &conn, bytes_const_view header,
-                          bytes_const_view body) {
+    Task<void> writev_all(async_file &conn, bytes_const_view header, bytes_const_view body) {
         while (header.size() != 0 || body.size() != 0) {
             auto ret = co_await coio::writev{conn, header, body};
             if (ret.error()) {
@@ -472,9 +474,7 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
     Task<void> sendfile_all(async_file &conn, int in_fd, size_t size) {
         size_t offset = 0;
         while (offset < size) {
-            auto ret = co_await coio::sendfile{conn, in_fd,
-                                               static_cast<off_t>(offset),
-                                               size - offset};
+            auto ret = co_await coio::sendfile{conn, in_fd, static_cast<off_t>(offset), size - offset};
             if (ret.error()) {
                 co_return;
             }
@@ -490,6 +490,36 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
     Task<bool> write_all_ok(async_file &conn, bytes_const_view buffer) {
         while (buffer.size() != 0) {
             auto ret = co_await coio::write{conn, buffer};
+            if (ret.error()) {
+                co_return false;
+            }
+            size_t n = ret.value();
+            if (n == 0) {
+                co_return false;
+            }
+            buffer = buffer.subspan(n);
+        }
+        co_return true;
+    }
+
+    // 流式写 + 写超时：超时取消当前 write，返回 false。
+    Task<bool> write_all_ok_timeout(async_file &conn, bytes_const_view buffer, int timeout_ms,
+                                    stop_source &write_stop) {
+        write_stop = stop_source::make();
+        stop_source timer = stop_source::make();
+        if (timeout_ms > 0) {
+            io_context::get().set_timeout(
+                std::chrono::milliseconds(timeout_ms), [write_stop] { write_stop.request_stop(); }, timer);
+        }
+        bool ok = co_await write_all_ok(conn, buffer, write_stop);
+        timer.request_stop();
+        co_return ok;
+    }
+
+    // 可取消的流式写：广播/慢客户端场景由 outbox wake 取消当前写。
+    Task<bool> write_all_ok(async_file &conn, bytes_const_view buffer, stop_source &stop) {
+        while (buffer.size() != 0) {
+            auto ret = co_await coio::write{conn, buffer, stop};
             if (ret.error()) {
                 co_return false;
             }
@@ -550,41 +580,80 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
         }
     }
 
-    // WebSocket：101 握手 → 帧循环（文本回显 + 广播给其他 WS 客户端；ping/pong；close）。
-    Task<void> serve_ws(async_file &conn, std::string const &accept,
-                        std::string pending) {
+    // WebSocket：101 握手 → 有界 outbox 帧循环（发布只走 hub，不再 echo/broadcast）。
+    Task<void> serve_ws(async_file &conn, std::string const &accept, std::string pending) {
         ++metrics().ws_total;
         auto head = realtime::ws_101_response(accept);
         if (!co_await write_all_ok(conn, bytes_const_view{head.data(), head.size()})) {
             co_return;
         }
+
+        stop_source read_stop;
+        stop_source write_stop;
+        bool reading = false;
+        ws_outbox outbox(ws_clients().max_bytes, ws_clients().policy, [&](bool closing) {
+            if (reading) {
+                read_stop.request_stop();
+            }
+            if (closing) {
+                write_stop.request_stop();
+            }
+        });
+        auto sub = ws_clients().add([&outbox](std::string text) {
+            auto encoded = realtime::ws_encode_frame(realtime::ws_text, text);
+            return outbox.push(std::move(encoded), false) == ws_push_result::accepted;
+        });
+        struct sub_guard {
+            ws_subscriber *sub;
+            ~sub_guard() {
+                ws_clients().remove(sub);
+            }
+        } guard{sub.get()};
+
         std::string buffer = std::move(pending);
         bytes_buffer in{8192};
-        std::deque<std::pair<std::string, bool>> out; // {frame, close_after}
-        stop_source read_stop;
-        bool reading = false;
-
-        // 广播注册：其他连接发来文本时入队，并取消当前读让本协程先写出去。
-        auto sub = ws_clients().add(
-            [&out, &read_stop, &reading](std::string text) {
-                out.emplace_back(realtime::ws_encode_frame(realtime::ws_text, text),
-                                 false);
-                if (reading) {
-                    read_stop.request_stop();
-                }
-            });
-
         for (;;) {
-            while (!out.empty()) {
-                auto item = std::move(out.front());
-                out.pop_front();
-                if (!co_await write_all_ok(
-                        conn, bytes_const_view{item.first.data(), item.first.size()})) {
+            while (auto item = outbox.pop()) {
+                if (!co_await write_all_ok_timeout(conn, bytes_const_view{item->frame.data(), item->frame.size()},
+                                                   m_conf.write_timeout_ms, write_stop)) {
+                    // 慢客户端在写阻塞时溢出：无法再写 close，直接释放连接。
+                    conn.close_now();
                     co_return;
                 }
-                if (item.second) {
+                if (item->close_after) {
                     co_return;
                 }
+            }
+
+            // 每次只处理一帧，然后回到顶部 flush：给正常客户端留出写机会，
+            // 避免一次 read 里解析上千帧把健康连接的 outbox 也撑爆。
+            realtime::ws_frame frame;
+            int parsed = realtime::ws_parse_frame(buffer, frame);
+            if (parsed > 0) {
+                if (frame.opcode == realtime::ws_text) {
+                    chat::Message msg;
+                    std::error_code ec;
+                    if (!reflect::json_decode(std::string_view(frame.payload), msg, ec) || msg.user.empty() ||
+                        msg.user.size() > 64 || msg.content.empty() || msg.content.size() > 4096) {
+                        outbox.request_close(1007);
+                    } else {
+                        auto result = chat::get_hub().publish(std::move(msg));
+                        if (result == chat::publish_result::storage_error) {
+                            outbox.request_close(1011);
+                        }
+                    }
+                } else if (frame.opcode == realtime::ws_ping) {
+                    outbox.push(realtime::ws_encode_frame(realtime::ws_pong, frame.payload), true);
+                } else if (frame.opcode == realtime::ws_close) {
+                    outbox.request_close(1000);
+                } else if (frame.opcode == realtime::ws_binary) {
+                    outbox.request_close(1003);
+                }
+                continue;
+            }
+            if (parsed < 0) {
+                outbox.request_close(1002);
+                continue;
             }
 
             reading = true;
@@ -593,7 +662,7 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
             reading = false;
             if (ret.error()) {
                 if (ret.error() == -ECANCELED) {
-                    continue; // 被广播唤醒：回到循环顶部 flush 队列
+                    continue; // 被 outbox wake 唤醒：回到顶部 flush
                 }
                 co_return;
             }
@@ -602,38 +671,6 @@ struct co_http_server : std::enable_shared_from_this<co_http_server> {
             }
             auto view = in.subspan(0, ret.value());
             buffer.append(view.data(), view.size());
-
-            for (;;) {
-                realtime::ws_frame frame;
-                int r = realtime::ws_parse_frame(buffer, frame);
-                if (r == 0) {
-                    break;
-                }
-                if (r < 0) {
-                    co_return;
-                }
-                if (frame.opcode == realtime::ws_text) {
-                    chat::Message msg;
-                    std::error_code ec;
-                    if (reflect::json_decode(std::string_view(frame.payload), msg, ec)) {
-                        if (!msg.user.empty() && !msg.content.empty()) {
-                            chat::get_hub().publish(std::move(msg));
-                        }
-                    }
-                    // 广播给其他 WS 客户端 + 回显自己。
-                    ws_clients().broadcast(frame.payload, sub.get());
-                    out.emplace_back(
-                        realtime::ws_encode_frame(realtime::ws_text, frame.payload),
-                        false);
-                } else if (frame.opcode == realtime::ws_ping) {
-                    out.emplace_back(
-                        realtime::ws_encode_frame(realtime::ws_pong, frame.payload),
-                        false);
-                } else if (frame.opcode == realtime::ws_close) {
-                    out.emplace_back(
-                        realtime::ws_encode_frame(realtime::ws_close, ""), true);
-                }
-            }
         }
     }
 

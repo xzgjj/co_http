@@ -7,6 +7,8 @@
 #include "co_http/co_io.hpp"
 #include "co_http/scheduler.hpp"
 
+#include "server_cli.hpp"
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +26,8 @@ using namespace std::chrono_literals;
 
 static size_t env_size(char const *name, size_t def) {
     char const *v = std::getenv(name);
-    if (!v || !*v) return def;
+    if (!v || !*v)
+        return def;
     try {
         return static_cast<size_t>(std::stoull(v));
     } catch (std::exception const &) {
@@ -34,7 +37,8 @@ static size_t env_size(char const *name, size_t def) {
 
 static int env_int(char const *name, int def) {
     char const *v = std::getenv(name);
-    if (!v || !*v) return def;
+    if (!v || !*v)
+        return def;
     try {
         return std::stoi(v);
     } catch (std::exception const &) {
@@ -54,9 +58,8 @@ static co_response static_for(co_request &request, std::string const &url) {
     }
     auto inm = request.headers.find("if-none-match");
     auto ae = request.headers.find("accept-encoding");
-    auto built = build_static_response(
-        *asset, inm != request.headers.end() ? inm->second : "",
-        ae != request.headers.end() ? ae->second : "");
+    auto built = build_static_response(*asset, inm != request.headers.end() ? inm->second : "",
+                                       ae != request.headers.end() ? ae->second : "");
     res.status = built.status;
     res.body = built.body;
     res.content_type = built.content_type;
@@ -68,8 +71,7 @@ static co_response static_for(co_request &request, std::string const &url) {
             compressed = true;
         }
     }
-    if (res.status == 200 && !compressed && !request.head && !request.tls &&
-        asset->fd >= 0) {
+    if (res.status == 200 && !compressed && !request.head && !request.tls && asset->fd >= 0) {
         res.sendfile_fd = asset->fd;
         res.sendfile_size = asset->content.size();
         res.body.clear();
@@ -96,9 +98,15 @@ static Task<co_response> handle_metrics(co_request &) {
 
 static Task<co_response> handle_send(co_request &request) {
     co_response res;
-    if (!chat::send_message(request.body)) {
+    auto result = chat::send_message(request.body);
+    if (result == chat::publish_result::invalid) {
         res.status = 400;
         res.body = "400 Bad Request";
+        co_return res;
+    }
+    if (result == chat::publish_result::storage_error) {
+        res.status = 503;
+        res.body = "503 Storage Unavailable";
         co_return res;
     }
     res.status = 200;
@@ -185,18 +193,29 @@ static void server() {
     io_context ctx;
 
     char const *static_root = std::getenv("STATIC_ROOT");
-    if (!static_root || !*static_root) static_root = "../static";
+    if (!static_root || !*static_root)
+        static_root = "../static";
     if (chdir(static_root) != 0) {
-        std::fprintf(stderr, "[chat-co] chdir '%s' failed: %s\n", static_root,
-                     strerror(errno));
+        std::fprintf(stderr, "[chat-co] chdir '%s' failed: %s\n", static_root, strerror(errno));
     }
     chat::load_static_file("index.html", "/", "text/html;charset=utf-8");
     chat::load_static_file("favicon.ico", "/favicon.ico", "image/x-icon");
-    chat::get_hub().append({"系统", "你好，欢迎来到聊天室"});
+
     char const *db = std::getenv("CHAT_DB");
     if (db && *db) {
-        chat::init_storage(db);
-        chat::load_storage_into_hub(chat::get_hub());
+        int busy = env_int("SQLITE_BUSY_TIMEOUT_MS", 5000);
+        int sync = env_int("SYNC_INTERVAL_MS", 0);
+        if (!chat::init_storage(db, busy, sync)) {
+            if (std::getenv("CHAT_DB_REQUIRED")) {
+                throw std::runtime_error("CHAT_DB cannot be opened");
+            }
+            std::fprintf(stderr, "[chat-co] storage disabled (open failed); memory only\n");
+        } else {
+            chat::load_storage_into_hub(chat::get_hub());
+        }
+    }
+    if (chat::get_hub().next_index() == 0) {
+        chat::get_hub().append({"系统", "你好，欢迎来到聊天室"});
     }
 
     auto srv = co_http_server::make();
@@ -213,12 +232,18 @@ static void server() {
     g_poll_timeout_ms = poll_timeout_ms;
     metrics().started_ms = now_ms();
 
-    char const *tls_cert = std::getenv("TLS_CERT");
-    char const *tls_key = std::getenv("TLS_KEY");
-    if (tls_cert && *tls_cert && tls_key && *tls_key) {
-        if (!tls().init(tls_cert, tls_key)) {
-            throw std::runtime_error("TLS init failed");
-        }
+    std::string ws_err;
+    if (!configure_ws_from_env(conf.max_body, ws_err)) {
+        throw std::runtime_error("WS config: " + ws_err);
+    }
+    chat::get_hub().on_message = [](chat::Message const &msg) { ws_clients().broadcast(reflect::json_encode(msg)); };
+
+    std::string tls_err;
+    if (!tls().init_from_env(tls_err)) {
+        throw std::runtime_error("TLS init failed: " + tls_err);
+    }
+    if (tls().enabled()) {
+        tls().inherit_write_timeout(conf.write_timeout_ms);
         std::fprintf(stderr, "[chat-co] TLS enabled\n");
     }
 
@@ -232,13 +257,17 @@ static void server() {
     router.route(http_method::GET, "/ws", handle_ws);
     router.route(http_method::POST, "/recv", handle_recv);
 
+    stop_source sync_stop = stop_source::make();
+    chat::start_storage_sync(sync_stop);
+
     char const *port = std::getenv("PORT");
-    if (!port || !*port) port = "8080";
-    std::fprintf(stderr, "[chat-co] listening on 0.0.0.0:%s (static=%s)\n", port,
-                 static_root);
+    if (!port || !*port)
+        port = "8080";
+    std::fprintf(stderr, "[chat-co] listening on 0.0.0.0:%s (static=%s)\n", port, static_root);
     srv->do_start("0.0.0.0", port);
 
     ctx.join();
+    sync_stop.request_stop();
 }
 
 // ---------------- 信号 ----------------
@@ -300,15 +329,13 @@ static bool selftest() {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && std::strcmp(argv[1], "--version") == 0) {
-        std::printf("co_http %s (coroutine)\n", CO_HTTP_VERSION);
+    if (server_cli::handle_version(argc, argv, "coroutine", CO_HTTP_VERSION)) {
         return 0;
     }
-    if (argc > 1 && std::strcmp(argv[1], "--help") == 0) {
-        std::printf("usage: %s [--version] [--help] [--selftest]\n"
-                    "  env: PORT STATIC_ROOT MAX_HEADER MAX_URL MAX_BODY MAX_CONN\n"
-                    "       REQUEST_TIMEOUT_MS WRITE_TIMEOUT_MS POLL_TIMEOUT_MS\n",
-                    argv[0]);
+    if (server_cli::handle_help(argc, argv,
+                                "usage: chat_server_co [--version] [--help] [--selftest]\n"
+                                "  env: PORT STATIC_ROOT MAX_HEADER MAX_URL MAX_BODY MAX_CONN\n"
+                                "       REQUEST_TIMEOUT_MS WRITE_TIMEOUT_MS POLL_TIMEOUT_MS\n")) {
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) {
